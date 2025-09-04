@@ -1,0 +1,31 @@
+[project]
+name = "fastapi-template"
+version = "0.1.0"
+description = "Backend template for Hakim - FastAPI"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "alembic>=1.16.5",
+    "asyncpg>=0.30.0",
+    "bandit>=1.8.6",
+    "fastapi[standard]>=0.116.1",
+    "psycopg2-binary>=2.9.10",
+    "psycopg[binary]>=3.2.9",
+    "pydantic>=2.11.7",
+    "pyrefly>=0.30.0",
+    "pytest>=8.4.1",
+    "pytest-cov>=6.2.1",
+    "python-json-logger>=3.3.0",
+    "ruff>=0.12.11",
+    "sqlalchemy>=2.0.43",
+    "structlog>=25.4.0",
+    "uvicorn>=0.35.0",
+]
+
+[tool.ruff]
+# Exclude Alembic migration files from ruff checks
+exclude = ["alembic/", "alembic/**/*.py"]
+
+[tool.ruff.lint]
+# Configure specific rules if needed
+ignore = []

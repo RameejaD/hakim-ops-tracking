@@ -1,0 +1,5 @@
+[errors]
+bad-argument-type = false
+no-matching-overload = false
+invalid-yield = false
+missing-attribute = false
