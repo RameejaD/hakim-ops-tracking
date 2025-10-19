@@ -50,6 +50,8 @@ WORKDIR /app
 
 # Copy application code
 COPY app/ ./app/
+COPY alembic/ ./alembic/
+COPY alembic.ini ./alembic.ini
 
 # Create necessary directories and set permissions
 RUN mkdir -p /app/logs /app/tmp && \
@@ -59,7 +61,7 @@ RUN mkdir -p /app/logs /app/tmp && \
 USER appuser
 
 # Expose port
-EXPOSE 8000
+EXPOSE 8003
 
 # Default command
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8003", "--workers", "1"]

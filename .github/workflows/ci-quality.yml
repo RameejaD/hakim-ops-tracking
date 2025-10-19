@@ -8,8 +8,8 @@ on:
 
 env:
   PYTHON_VERSION: "3.13"
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  AWS_REGION: "me-central-1" # Replace with your AWS region
+  ECR_REPOSITORY: "hakim-backend/hakim-ops-tracking" # Your ECR repository name
 
 permissions:
   contents: read
@@ -104,7 +104,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:17
+        image: postgis/postgis:17-3.5
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_USER: postgres
@@ -187,23 +187,30 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to Container Registry
-        uses: docker/login-action@v3
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set tag name
+        id: vars
+        run: |
+          echo "TAG_NAME=dev" >> $GITHUB_ENV
 
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
           tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=sha,prefix={{branch}}-
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ env.TAG_NAME }}-{{sha}}
+            type=raw,value=${{ env.TAG_NAME }}-latest
+
 
       - name: Build and push Docker image
         id: build
@@ -218,3 +225,49 @@ jobs:
           cache-to: type=gha,mode=max
           build-args: |
             PYTHON_VERSION=${{ env.PYTHON_VERSION }}
+      - name: Trigger infrastructure repo deployment
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.INFRA_REPO_PAT }}
+          repository: IBTIKAR-IT-Dubai/hakim-infra-compose
+          event-type: service-updated
+          client-payload: |
+            {
+              "service": "hakim-ops-tracking"
+            }
+      - name: Wait for infrastructure deployment to finish
+        env:
+          GITHUB_TOKEN: ${{ secrets.INFRA_REPO_PAT }}
+        run: |
+          REPO="IBTIKAR-IT-Dubai/hakim-infra-compose"
+          echo "⏳ Waiting for workflow in $REPO triggered by repository_dispatch..."
+
+          sleep 20  # Give GitHub a few seconds to start the workflow
+
+          for i in {1..30}; do
+            RUN_ID=$(gh run list -R $REPO --json databaseId,event,status,conclusion \
+              -q '.[] | select(.event=="repository_dispatch") | .databaseId' | head -n1)
+
+            if [[ -z "$RUN_ID" ]]; then
+              echo "No workflow found yet... waiting 15s"
+              sleep 15
+              continue
+            fi
+
+            STATUS=$(gh run view "$RUN_ID" -R "$REPO" --json status,conclusion \
+              -q '.status + ":" + (.conclusion // "none")')
+            echo "Current status: $STATUS"
+
+            if [[ "$STATUS" == "completed:success" ]]; then
+              echo "✅ Infrastructure deployment succeeded!"
+              exit 0
+            elif [[ "$STATUS" == "completed:failure" ]]; then
+              echo "❌ Infrastructure deployment failed!"
+              exit 1
+            fi
+
+            sleep 30
+          done
+
+          echo "Timed out waiting for infrastructure deployment to finish."
+          exit 1
