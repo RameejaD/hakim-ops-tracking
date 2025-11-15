@@ -15,4 +15,4 @@ async def health_check():
     """
     logger.debug("Health check endpoint accessed")
 
-    return {"status": "healthy", "service": "fastapi-template", "version": "0.1.0"}
+    return {"status": "healthy", "service": "hakim-ops-tracking", "version": "0.1.0"}

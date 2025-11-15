@@ -10,3 +10,9 @@ wheels/
 .venv
 .coverage
 *.xml
+.env
+.ruff_cache
+.pytest_cache
+htmlcov/
+.vscode
+Assests/

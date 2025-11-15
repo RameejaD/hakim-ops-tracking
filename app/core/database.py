@@ -5,7 +5,8 @@ import os
 
 # Database URL
 DATABASE_URL = os.getenv(
-    "DATABASE_URL", "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"
+    "DATABASE_URL",
+    "postgresql+asyncpg://postgres:postgres@localhost:5432/hakim_db_stage",
 )
 
 # Create async engine with optimized pooling
@@ -35,12 +36,12 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """
     Dependency to get database session.
     """
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
+    session = AsyncSessionLocal()
+    try:
+        yield session
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+    finally:
+        await session.close()

@@ -1,0 +1,44 @@
+# .pre-commit-config.yaml
+
+# This configuration is designed to match the 'quality-gates' job
+# in your GitHub Actions workflow.
+
+repos:
+-   repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+    -   id: trailing-whitespace   # Trims trailing whitespace
+    -   id: end-of-file-fixer     # Ensures files end in a newline
+    -   id: check-yaml            # Checks YAML files for syntax errors
+    -   id: check-toml            # Checks TOML files for syntax errors
+    -   id: check-merge-conflict  # Prevents merging files with conflict markers
+
+-   repo: https://github.com/astral-sh/ruff-pre-commit
+    # Use a version of Ruff that matches your project
+    rev: v0.5.5
+    hooks:
+    # This hook runs the Ruff linter and auto-fixes issues when possible.
+    # It corresponds to the "Linting (Ruff)" step in your CI.
+    -   id: ruff
+        args: [--fix, --exit-non-zero-on-fix]
+    # This hook runs the Ruff formatter.
+    # It corresponds to the "Code formatting check (Ruff)" step in your CI.
+    -   id: ruff-format
+
+-   repo: https://github.com/pycqa/bandit
+    rev: 1.7.9
+    hooks:
+    # This runs the Bandit security scanner with the same arguments as your CI.
+    -   id: bandit
+        args: ["-c", "pyproject.toml", "-r", "app", "tests"]
+
+-   repo: local
+    hooks:
+    # This local hook runs the Pyrefly type checker.
+    # It requires that you have your project dependencies installed (e.g., via `uv sync`).
+    -   id: pyrefly-type-check
+        name: Type checking (Pyrefly)
+        entry: uv run pyrefly check .
+        language: python
+        types: [python]
+        pass_filenames: false # Run on the whole project at once

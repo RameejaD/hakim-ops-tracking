@@ -12,8 +12,11 @@ dependencies = [
     "psycopg2-binary>=2.9.10",
     "psycopg[binary]>=3.2.9",
     "pydantic>=2.11.7",
+    "pydantic-settings>=2.10.1",
+    "pyjwt[crypto]>=2.10.1",
     "pyrefly>=0.30.0",
     "pytest>=8.4.1",
+    "pytest-asyncio>=0.25.0",
     "pytest-cov>=6.2.1",
     "python-json-logger>=3.3.0",
     "ruff>=0.12.11",
@@ -29,3 +32,27 @@ exclude = ["alembic/", "alembic/**/*.py"]
 [tool.ruff.lint]
 # Configure specific rules if needed
 ignore = []
+
+[tool.pyrefly]
+project-includes = ["**/*"]
+project-excludes = [
+    "**/node_modules",
+    "**/__pycache__",
+    '**/*venv/**\*',
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra -q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = [
+  "."
+]
+markers = [
+    "integration: marks tests as integration tests (deselect with '-m \"not integration\"')",
+    "unit: marks tests as unit tests"
+]
+
+[tool.bandit]
+exclude_dirs = ["tests"]

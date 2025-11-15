@@ -11,6 +11,13 @@ from alembic import context
 # access to the values within the .ini file in use.
 config = context.config
 
+# Load database URL from settings
+from app.core.config import settings
+db_url = settings.DATABASE_URL
+if not db_url:
+    raise RuntimeError("DATABASE_URL environment variable is not set")
+config.set_main_option("sqlalchemy.url", db_url)
+
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
 if config.config_file_name is not None:
@@ -19,6 +26,8 @@ if config.config_file_name is not None:
 # add your model's MetaData object here
 # for 'autogenerate' support
 from app.core.database import Base
+# Import all models so Alembic can detect them
+from app.models import *  # noqa
 
 target_metadata = Base.metadata
 
@@ -46,6 +55,8 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        version_table="alembic_version_ops",
+        version_table_schema="public",
     )
 
     with context.begin_transaction():
@@ -53,7 +64,12 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        version_table="alembic_version_ops",
+        version_table_schema="public",
+    )
 
     with context.begin_transaction():
         context.run_migrations()

@@ -1,11 +1,13 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.logging import get_logger
-from app.core.middleware import LoggingMiddleware
+from app.core.middleware import LoggingMiddleware, StandardResponseMiddleware
 from app.api.router import router as api_router
+from app.core.config import settings
 
 
 # Get logger for this module
@@ -26,19 +28,50 @@ async def lifespan(app: FastAPI):
     logger.info("Application shutting down")
 
 
+# OpenAPI tags for better documentation organization
+openapi_tags = [
+    {
+        "name": "Health",
+        "description": "Health check endpoints for monitoring application status",
+    },
+    {
+        "name": "Auth",
+        "description": "Authentication and authorization endpoints with JWT token validation",
+    },
+]
+
 # Create FastAPI application
 app = FastAPI(
-    title="FastAPI Template",
-    description="Backend template for Hakim - FastAPI",
+    title="Hakim Ops Tracking API",
+    description="Backend API for Hakim Ops Tracking in the Hakim application",
     version="0.1.0",
     lifespan=lifespan,
+    openapi_tags=openapi_tags,
+    docs_url="/ops-tracking/v1/docs",
+    openapi_url="/ops-tracking/v1/openapi.json",
+    redoc_url=None,  # Hide ReDoc, keep only Swagger UI
 )
-
-# Add logging middleware
 app.add_middleware(LoggingMiddleware)
 
-# Include API routes
-app.include_router(api_router, prefix="/api")
+# Add CORS middleware
+cors_origins = (
+    settings.CORS_ALLOWED_ORIGINS.split(",") if settings.CORS_ALLOWED_ORIGINS else ["*"]
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
+    allow_headers=["*"],
+)
+
+# Add middlewares
+# pyrefly: ignore[bad-argument-type]
+app.add_middleware(StandardResponseMiddleware)
+
+
+# Include API routes with service-specific versioning
+app.include_router(api_router, prefix="/ops-tracking/v1")
 
 
 @app.exception_handler(Exception)
@@ -55,7 +88,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
     return JSONResponse(
-        status_code=500,
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={
             "error": "Internal server error",
             "request_id": getattr(request.state, "request_id", None),
@@ -63,8 +96,8 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 async def root():
-    """Root endpoint with logging example."""
+    """Root endpoint."""
     logger.info("Root endpoint accessed")
-    return {"message": "OpenAPI documentation is available at /docs"}
+    return {"message": "OpenAPI documentation is available at /ops-tracking/v1/docs"}
