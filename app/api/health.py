@@ -7,7 +7,7 @@ logger = get_logger(__name__)
 router = APIRouter()
 
 
-@router.get("/v1/health")
+@router.get("/health")
 async def health_check():
     """
     Health check endpoint.

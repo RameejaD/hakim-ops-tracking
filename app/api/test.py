@@ -17,6 +17,7 @@ async def test_authenticated_endpoint(user: dict = Depends(get_current_user)):
     logger.info("Test endpoint accessed", user=user.get("preferred_username"))
 
     return {
+        "success": True,
         "message": "Authentication successful",
         "user": {
             "username": user.get("preferred_username"),
