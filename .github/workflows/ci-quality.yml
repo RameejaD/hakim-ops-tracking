@@ -3,8 +3,7 @@ name: CI Quality Pipeline
 on:
   push:
     branches: [master, dev, staging]
-  pull_request:
-    branches: [master, dev, staging]
+
 
 env:
   PYTHON_VERSION: "3.13"
