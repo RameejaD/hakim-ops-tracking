@@ -8,6 +8,8 @@ from app.core.logging import get_logger
 from app.core.middleware import LoggingMiddleware, StandardResponseMiddleware
 from app.api.router import router as api_router
 from app.core.config import settings
+from app.websocket import websocket_router, start_redis_listener, stop_redis_listener
+from app.consumers import start_sqs_consumer, stop_sqs_consumer
 
 
 # Get logger for this module
@@ -22,10 +24,37 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info("Application starting up", version="0.1.0")
 
+    # Start Redis pub/sub listener for cross-instance WebSocket sync
+    try:
+        await start_redis_listener()
+        logger.info("Redis pub/sub listener started")
+    except Exception as e:
+        logger.warning(f"Failed to start Redis listener (WebSocket sync disabled): {e}")
+
+    # Start SQS consumer for event processing (production only)
+    if not settings.EVENTS_LOCAL_MODE:
+        try:
+            await start_sqs_consumer()
+            logger.info("SQS consumer started")
+        except Exception as e:
+            logger.warning(f"Failed to start SQS consumer: {e}")
+
     yield
 
     # Shutdown
     logger.info("Application shutting down")
+
+    # Stop SQS consumer
+    try:
+        await stop_sqs_consumer()
+    except Exception as e:
+        logger.warning(f"Error stopping SQS consumer: {e}")
+
+    # Stop Redis pub/sub listener
+    try:
+        await stop_redis_listener()
+    except Exception as e:
+        logger.warning(f"Error stopping Redis listener: {e}")
 
 
 # OpenAPI tags for better documentation organization
@@ -72,6 +101,9 @@ app.add_middleware(StandardResponseMiddleware)
 
 # Include API routes with service-specific versioning
 app.include_router(api_router, prefix="/ops-tracking/v1")
+
+# Include WebSocket routes
+app.include_router(websocket_router, prefix="/ops-tracking/v1", tags=["WebSocket"])
 
 
 @app.exception_handler(Exception)

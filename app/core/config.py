@@ -31,6 +31,22 @@ class Settings(BaseSettings):
 
     LOG_LEVEL: str = "INFO"
 
+    # AWS Configuration for SNS/SQS
+    AWS_REGION: str = ""
+
+    # SNS Topics
+    SNS_BOOKING_EVENTS_TOPIC_ARN: str = ""
+    SNS_DRIVER_EVENTS_TOPIC_ARN: str = ""
+    SNS_PAYMENT_EVENTS_TOPIC_ARN: str = ""
+
+    # SQS Queues
+    SQS_WEBSOCKET_EVENTS_QUEUE_URL: str = ""
+    SQS_EVENTS_DEAD_LETTER_QUEUE_URL: str = ""
+
+    # Event system settings
+    EVENTS_ENABLED: bool = True
+    EVENTS_LOCAL_MODE: bool = True  # Use local Redis pub/sub instead of SNS/SQS in dev
+
     model_config = SettingsConfigDict(
         env_file=env_path,
         extra="ignore",
