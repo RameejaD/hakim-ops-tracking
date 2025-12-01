@@ -2,16 +2,12 @@ from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 import os
+from app.core.config import settings
 
-# Database URL
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql+asyncpg://postgres:postgres@localhost:5432/hakim_db_stage",
-)
 
 # Create async engine with optimized pooling
 engine = create_async_engine(
-    DATABASE_URL,
+    settings.DATABASE_URL,
     echo=os.getenv("DATABASE_ECHO", "false").lower() == "true",
     pool_size=int(os.getenv("DATABASE_POOL_SIZE", "20")),
     max_overflow=int(os.getenv("DATABASE_MAX_OVERFLOW", "30")),

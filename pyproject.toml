@@ -5,9 +5,13 @@ description = "Backend template for Hakim - FastAPI"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "aioboto3>=15.5.0",
     "alembic>=1.16.5",
     "asyncpg>=0.30.0",
+    "greenlet>=3.0.0",
+    "redis>=5.0.0",
     "bandit>=1.8.6",
+    "pre-commit>=4.3.0",
     "fastapi[standard]>=0.116.1",
     "psycopg2-binary>=2.9.10",
     "psycopg[binary]>=3.2.9",

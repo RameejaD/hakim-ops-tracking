@@ -1,0 +1,458 @@
+"""
+Driver step service implementing state machine logic for different service types.
+"""
+
+import logging
+from datetime import datetime, timezone
+from typing import Optional
+from uuid import UUID
+
+from sqlalchemy import select, and_
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.driver_steps import (
+    DriverStep,
+    ServiceType,
+    StepStatus,
+    SERVICE_TYPE_STEPS,
+)
+from app.events import (
+    EventType,
+    ActorRole,
+    publish_event,
+    determine_target_rooms,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class StepService:
+    """
+    Service for managing driver workflow steps.
+
+    Handles:
+    - Initializing steps for a booking
+    - Transitioning between steps
+    - Validating step transitions
+    - Publishing step update events
+    """
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    async def initialize_steps(
+        self,
+        booking_id: UUID,
+        service_type: ServiceType,
+        driver_id: UUID,
+    ) -> list[DriverStep]:
+        """
+        Initialize all steps for a booking based on service type.
+
+        Args:
+            booking_id: The booking ID
+            service_type: Type of service (general_repair, quick_service, etc.)
+            driver_id: Assigned driver/technician ID
+
+        Returns:
+            List of created DriverStep records
+        """
+        steps_config = SERVICE_TYPE_STEPS.get(service_type, [])
+
+        if not steps_config:
+            raise ValueError(f"Unknown service type: {service_type}")
+
+        # Check if steps already exist
+        existing = await self.db.execute(
+            select(DriverStep).where(DriverStep.booking_id == booking_id)
+        )
+        if existing.scalars().first():
+            logger.warning(f"Steps already exist for booking {booking_id}")
+            return await self.get_steps(booking_id)
+
+        # Create all steps
+        created_steps = []
+        for step_config in steps_config:
+            step = DriverStep(
+                booking_id=booking_id,
+                service_type=service_type.value,
+                step_name=step_config["name"],
+                step_display_name=step_config["display_name"],
+                step_order=step_config["order"],
+                status=StepStatus.PENDING.value,
+                driver_id=driver_id,
+                step_data={
+                    "requires_approval": step_config.get("requires_approval", False)
+                },
+            )
+            self.db.add(step)
+            created_steps.append(step)
+
+        await self.db.commit()
+
+        # Refresh to get generated IDs
+        for step in created_steps:
+            await self.db.refresh(step)
+
+        logger.info(f"Initialized {len(created_steps)} steps for booking {booking_id}")
+        return created_steps
+
+    async def get_steps(self, booking_id: UUID) -> list[DriverStep]:
+        """Get all steps for a booking ordered by step_order."""
+        result = await self.db.execute(
+            select(DriverStep)
+            .where(DriverStep.booking_id == booking_id)
+            .order_by(DriverStep.step_order)
+        )
+        return list(result.scalars().all())
+
+    async def get_current_step(self, booking_id: UUID) -> Optional[DriverStep]:
+        """
+        Get the current active step for a booking.
+
+        Returns the first step that is 'in_progress', or the first 'pending' step
+        if no step is in progress.
+        """
+        steps = await self.get_steps(booking_id)
+
+        # Find in_progress step
+        for step in steps:
+            if step.status == StepStatus.IN_PROGRESS.value:
+                return step
+
+        # Find first pending step
+        for step in steps:
+            if step.status == StepStatus.PENDING.value:
+                return step
+
+        return None
+
+    async def start_step(
+        self,
+        booking_id: UUID,
+        step_id: UUID,
+        actor_id: UUID,
+        actor_role: ActorRole,
+        metadata: Optional[dict] = None,
+    ) -> DriverStep:
+        """
+        Start a step (transition from pending to in_progress).
+
+        Args:
+            booking_id: The booking ID
+            step_id: The step ID to start
+            actor_id: User starting the step
+            actor_role: Role of the actor
+            metadata: Optional step metadata
+
+        Returns:
+            Updated DriverStep
+        """
+        step = await self._get_step(booking_id, step_id)
+
+        # Validate transition
+        if step.status != StepStatus.PENDING.value:
+            raise ValueError(f"Cannot start step in status: {step.status}")
+
+        # Ensure previous steps are completed
+        previous_steps = await self.db.execute(
+            select(DriverStep).where(
+                and_(
+                    DriverStep.booking_id == booking_id,
+                    DriverStep.step_order < step.step_order,
+                )
+            )
+        )
+        for prev_step in previous_steps.scalars():
+            if prev_step.status not in (
+                StepStatus.COMPLETED.value,
+                StepStatus.SKIPPED.value,
+            ):
+                raise ValueError(
+                    f"Previous step '{prev_step.step_name}' must be completed first"
+                )
+
+        # Update step
+        previous_status = step.status
+        step.status = StepStatus.IN_PROGRESS.value
+        step.started_at = datetime.now(timezone.utc)
+        if metadata:
+            step.step_data = {**(step.step_data or {}), **metadata}
+
+        await self.db.commit()
+        await self.db.refresh(step)
+
+        # Publish event
+        await self._publish_step_event(
+            step=step,
+            previous_status=previous_status,
+            actor_id=actor_id,
+            actor_role=actor_role,
+        )
+
+        logger.info(f"Started step {step.step_name} for booking {booking_id}")
+        return step
+
+    async def complete_step(
+        self,
+        booking_id: UUID,
+        step_id: UUID,
+        actor_id: UUID,
+        actor_role: ActorRole,
+        metadata: Optional[dict] = None,
+    ) -> DriverStep:
+        """
+        Complete a step (transition from in_progress to completed).
+
+        Args:
+            booking_id: The booking ID
+            step_id: The step ID to complete
+            actor_id: User completing the step
+            actor_role: Role of the actor
+            metadata: Optional step metadata (images, notes, etc.)
+
+        Returns:
+            Updated DriverStep
+        """
+        step = await self._get_step(booking_id, step_id)
+
+        # Validate transition
+        if step.status != StepStatus.IN_PROGRESS.value:
+            raise ValueError(f"Cannot complete step in status: {step.status}")
+
+        # Check if step requires approval and has pending approval
+        if step.step_data and step.step_data.get("requires_approval"):
+            # Check for pending approval
+            from app.models.approvals import ApprovalRequest, ApprovalStatus
+
+            pending_approval = await self.db.execute(
+                select(ApprovalRequest).where(
+                    and_(
+                        ApprovalRequest.step_id == step_id,
+                        ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                    )
+                )
+            )
+            if pending_approval.scalars().first():
+                raise ValueError(
+                    "Step has pending approval - cannot complete until approved"
+                )
+
+        # Update step
+        previous_status = step.status
+        step.status = StepStatus.COMPLETED.value
+        step.completed_at = datetime.now(timezone.utc)
+        if metadata:
+            step.step_data = {**(step.step_data or {}), **metadata}
+
+        await self.db.commit()
+        await self.db.refresh(step)
+
+        # Get next step info
+        next_step = await self._get_next_step(booking_id, step.step_order)
+
+        # Publish event
+        await self._publish_step_event(
+            step=step,
+            previous_status=previous_status,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            next_step_name=next_step.step_display_name if next_step else None,
+        )
+
+        logger.info(f"Completed step {step.step_name} for booking {booking_id}")
+        return step
+
+    async def skip_step(
+        self,
+        booking_id: UUID,
+        step_id: UUID,
+        actor_id: UUID,
+        actor_role: ActorRole,
+        reason: Optional[str] = None,
+    ) -> DriverStep:
+        """
+        Skip a step (for optional steps or admin override).
+
+        Args:
+            booking_id: The booking ID
+            step_id: The step ID to skip
+            actor_id: User skipping the step
+            actor_role: Role of the actor (usually admin)
+            reason: Reason for skipping
+
+        Returns:
+            Updated DriverStep
+        """
+        step = await self._get_step(booking_id, step_id)
+
+        # Validate transition
+        if step.status not in (StepStatus.PENDING.value, StepStatus.IN_PROGRESS.value):
+            raise ValueError(f"Cannot skip step in status: {step.status}")
+
+        # Update step
+        previous_status = step.status
+        step.status = StepStatus.SKIPPED.value
+        step.completed_at = datetime.now(timezone.utc)
+        step.step_data = {
+            **(step.step_data or {}),
+            "skipped_reason": reason,
+            "skipped_by": str(actor_id),
+        }
+
+        await self.db.commit()
+        await self.db.refresh(step)
+
+        # Publish event
+        await self._publish_step_event(
+            step=step,
+            previous_status=previous_status,
+            actor_id=actor_id,
+            actor_role=actor_role,
+        )
+
+        logger.info(f"Skipped step {step.step_name} for booking {booking_id}")
+        return step
+
+    async def update_step_metadata(
+        self,
+        booking_id: UUID,
+        step_id: UUID,
+        metadata: dict,
+        actor_id: UUID,
+        actor_role: ActorRole,
+    ) -> DriverStep:
+        """
+        Update step metadata without changing status.
+
+        Used for adding images, notes, location data, etc.
+        """
+        step = await self._get_step(booking_id, step_id)
+
+        step.step_data = {**(step.step_data or {}), **metadata}
+
+        await self.db.commit()
+        await self.db.refresh(step)
+
+        logger.info(f"Updated metadata for step {step.step_name}")
+        return step
+
+    async def get_step_summary(self, booking_id: UUID) -> dict:
+        """
+        Get a summary of all steps for a booking.
+
+        Returns:
+            Dictionary with step summary information
+        """
+        steps = await self.get_steps(booking_id)
+
+        if not steps:
+            return {"status": "not_initialized", "steps": []}
+
+        total = len(steps)
+        completed = sum(1 for s in steps if s.status == StepStatus.COMPLETED.value)
+        skipped = sum(1 for s in steps if s.status == StepStatus.SKIPPED.value)
+
+        current_step = await self.get_current_step(booking_id)
+
+        return {
+            "status": "completed" if completed + skipped == total else "in_progress",
+            "total_steps": total,
+            "completed_steps": completed,
+            "skipped_steps": skipped,
+            "current_step": current_step.step_display_name if current_step else None,
+            "current_step_order": current_step.step_order if current_step else None,
+            "progress_percentage": round((completed + skipped) / total * 100, 1),
+            "steps": [
+                {
+                    "step_id": str(s.step_id),
+                    "name": s.step_name,
+                    "display_name": s.step_display_name,
+                    "order": s.step_order,
+                    "status": s.status,
+                    "started_at": s.started_at.isoformat() if s.started_at else None,
+                    "completed_at": s.completed_at.isoformat()
+                    if s.completed_at
+                    else None,
+                    "requires_approval": s.step_data.get("requires_approval", False)
+                    if s.step_data
+                    else False,
+                }
+                for s in steps
+            ],
+        }
+
+    async def _get_step(self, booking_id: UUID, step_id: UUID) -> DriverStep:
+        """Get a specific step with validation."""
+        result = await self.db.execute(
+            select(DriverStep).where(
+                and_(
+                    DriverStep.booking_id == booking_id,
+                    DriverStep.step_id == step_id,
+                )
+            )
+        )
+        step = result.scalars().first()
+
+        if not step:
+            raise ValueError(f"Step {step_id} not found for booking {booking_id}")
+
+        return step
+
+    async def _get_next_step(
+        self, booking_id: UUID, current_order: int
+    ) -> Optional[DriverStep]:
+        """Get the next step after the current one."""
+        result = await self.db.execute(
+            select(DriverStep).where(
+                and_(
+                    DriverStep.booking_id == booking_id,
+                    DriverStep.step_order == current_order + 1,
+                )
+            )
+        )
+        return result.scalars().first()
+
+    async def _publish_step_event(
+        self,
+        step: DriverStep,
+        previous_status: str,
+        actor_id: UUID,
+        actor_role: ActorRole,
+        next_step_name: Optional[str] = None,
+    ) -> None:
+        """Publish a driver.step_updated event."""
+        target_rooms = await determine_target_rooms(
+            step.booking_id,
+            EventType.DRIVER_STEP_UPDATED,
+            include_admin=True,
+        )
+
+        await publish_event(
+            event_type=EventType.DRIVER_STEP_UPDATED,
+            booking_id=step.booking_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            data={
+                "step_id": step.step_id,
+                "step_name": step.step_name,
+                "step_display_name": step.step_display_name,
+                "step_order": step.step_order,
+                "previous_status": previous_status,
+                "new_status": step.status,
+                "service_type": step.service_type,
+                "driver_id": step.driver_id,
+                "step_metadata": step.step_data,
+                "next_step": next_step_name,
+                "requires_approval": step.step_data.get("requires_approval", False)
+                if step.step_data
+                else False,
+            },
+            target_rooms=target_rooms,
+        )
+
+
+# Global service factory
+def get_step_service(db: AsyncSession) -> StepService:
+    """Get a step service instance."""
+    return StepService(db)

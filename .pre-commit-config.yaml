@@ -41,4 +41,4 @@ repos:
         entry: uv run pyrefly check .
         language: python
         types: [python]
-        pass_filenames: false # Run on the whole project at once
+        pass_filenames: true # Run on the whole project at once
