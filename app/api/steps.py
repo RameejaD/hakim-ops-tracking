@@ -2,6 +2,7 @@
 REST API endpoints for driver step management.
 """
 
+import logging
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
@@ -15,6 +16,8 @@ from app.core.auth import get_current_user
 from app.services.step_service import get_step_service
 from app.models.driver_steps import ServiceType
 from app.events import ActorRole
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -114,11 +117,68 @@ def get_actor_role(user: dict) -> ActorRole:
 
 
 @router.post(
+    "/steps/initialize-drive",
+    response_model=StepResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Initialize drive step when driver accepts",
+    description="Create only the drive_to_location step when driver accepts dispatch.",
+)
+async def initialize_drive_step(
+    request: InitializeStepsRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Initialize only the drive_to_location step when driver accepts."""
+    try:
+        service_type = ServiceType(request.service_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid service type. Must be one of: {[t.value for t in list(ServiceType)]}",
+        )
+
+    service = get_step_service(db)
+
+    try:
+        step = await service.initialize_drive_step(
+            booking_id=request.booking_id,
+            service_type=service_type,
+            driver_id=request.driver_id,
+        )
+
+        return StepResponse(
+            step_id=step.step_id,
+            booking_id=step.booking_id,
+            service_type=step.service_type,
+            step_name=step.step_name,
+            step_display_name=step.step_display_name,
+            step_order=step.step_order,
+            status=step.status,
+            started_at=step.started_at,
+            completed_at=step.completed_at,
+            driver_id=step.driver_id,
+            metadata=step.step_data,
+            requires_approval=step.step_data.get("requires_approval", False)
+            if step.step_data
+            else False,
+            created_at=step.created_at,
+            updated_at=step.updated_at,
+        )
+
+    except Exception as e:
+        logger.error(f"Error initializing drive step: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to initialize drive step: {str(e)}",
+        )
+
+
+@router.post(
     "/steps/initialize",
     response_model=List[StepResponse],
     status_code=status.HTTP_201_CREATED,
-    summary="Initialize steps for a booking",
-    description="Create all workflow steps for a booking based on service type. Called when technician is assigned.",
+    summary="Initialize remaining service steps",
+    description="Create remaining workflow steps when driver starts service. Skips drive_to_location if it exists.",
 )
 async def initialize_steps(
     request: InitializeStepsRequest,

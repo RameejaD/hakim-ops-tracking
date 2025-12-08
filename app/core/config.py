@@ -33,6 +33,7 @@ class Settings(BaseSettings):
 
     # AWS Configuration for SNS/SQS
     AWS_REGION: str = ""
+    AWS_S3_BUCKET_NAME: str = ""
 
     # SNS Topics
     SNS_BOOKING_EVENTS_TOPIC_ARN: str = ""
@@ -54,3 +55,8 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def get_settings() -> Settings:
+    """Get settings instance."""
+    return settings

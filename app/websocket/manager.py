@@ -12,6 +12,7 @@ from uuid import UUID
 
 from fastapi import WebSocket
 from starlette.websockets import WebSocketState
+import redis.asyncio as redis
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,10 @@ class WebSocketManager:
         self._handlers: dict[
             str, Callable[[ConnectionInfo, dict], Awaitable[None]]
         ] = {}
+        # Event deduplication: connection_id -> set of sent event_ids
+        self._sent_events: dict[str, set[str]] = {}
+        # Redis client for global deduplication (lazy loaded)
+        self._redis_client: Optional[redis.Redis] = None
 
     async def connect(
         self,
@@ -142,6 +147,10 @@ class WebSocketManager:
                 self._user_connections[user_key].discard(connection_id)
                 if not self._user_connections[user_key]:
                     del self._user_connections[user_key]
+
+            # Clean up sent events tracking for this connection
+            if connection_id in self._sent_events:
+                del self._sent_events[connection_id]
 
             # Remove connection
             del self._connections[connection_id]
@@ -463,6 +472,222 @@ class WebSocketManager:
         """Total number of active rooms."""
         return len(self._rooms)
 
+    async def _get_redis_client(self):
+        """Get or create Redis client for global deduplication."""
+        if self._redis_client is None:
+            try:
+                from app.events.publisher import get_redis_client
+
+                self._redis_client = await get_redis_client()
+            except Exception as e:
+                logger.warning(
+                    f"Failed to initialize Redis client for deduplication: {e}"
+                )
+        return self._redis_client
+
+    async def _is_event_already_sent_globally(self, event_id: str) -> bool:
+        """
+        Check if an event has already been sent globally (across all instances).
+        Uses Redis with TTL for cross-instance deduplication.
+
+        Args:
+            event_id: Unique event identifier
+
+        Returns:
+            True if event was already sent, False otherwise
+        """
+        try:
+            redis_client = await self._get_redis_client()
+            if redis_client is None:
+                # If Redis is unavailable, skip global dedup (fail open)
+                return False
+
+            redis_key = f"event:sent:{event_id}"
+
+            # Check if key exists
+            exists = await redis_client.exists(redis_key)
+            if exists:
+                logger.debug(f"Event {event_id} already sent globally (found in Redis)")
+                return True
+
+            # Mark as sent with 1 hour TTL
+            await redis_client.setex(redis_key, 3600, "1")
+            return False
+
+        except Exception as e:
+            logger.warning(
+                f"Redis deduplication check failed for event {event_id}: {e}"
+            )
+            # Fail open - allow event if Redis check fails
+            return False
+
+    def _is_event_already_sent_to_connection(
+        self, connection_id: str, event_id: str
+    ) -> bool:
+        """
+        Check if an event has already been sent to a specific connection.
+
+        Args:
+            connection_id: Connection identifier
+            event_id: Event identifier
+
+        Returns:
+            True if event was already sent to this connection
+        """
+        if connection_id not in self._sent_events:
+            self._sent_events[connection_id] = set()
+
+        if event_id in self._sent_events[connection_id]:
+            logger.debug(f"Event {event_id} already sent to connection {connection_id}")
+            return True
+
+        # Mark as sent to this connection
+        self._sent_events[connection_id].add(event_id)
+
+        # Limit set size to prevent memory leaks (keep last 1000 events per connection)
+        if len(self._sent_events[connection_id]) > 1000:
+            # Remove oldest events (convert to list, remove first 100)
+            events_list = list(self._sent_events[connection_id])
+            self._sent_events[connection_id] = set(events_list[100:])
+
+        return False
+
+    async def send_event_with_deduplication(
+        self,
+        room: str,
+        event: dict,
+        exclude_connections: Optional[set[str]] = None,
+    ) -> int:
+        """
+        Send an event to a room with deduplication (both connection-level and global).
+
+        Args:
+            room: Room name to broadcast to
+            event: Event dictionary (must have event_id in metadata or root)
+            exclude_connections: Connection IDs to exclude
+
+        Returns:
+            Number of connections message was sent to
+        """
+        # Extract event_id
+        event_id = None
+        if "event" in event and isinstance(event["event"], dict):
+            event_id = event["event"].get("event_id")
+        elif "event_id" in event:
+            event_id = event["event_id"]
+
+        if not event_id:
+            # No event_id, fall back to regular send
+            logger.warning("Event missing event_id, skipping deduplication")
+            return await self.send_to_room(room, event, exclude_connections)
+
+        event_id_str = str(event_id)
+
+        # Global deduplication check (Redis)
+        if await self._is_event_already_sent_globally(event_id_str):
+            logger.info(
+                f"Skipping duplicate event {event_id_str} (already sent globally)"
+            )
+            return 0
+
+        # Send to connections in room with connection-level deduplication
+        exclude_connections = exclude_connections or set()
+        connection_ids = self._rooms.get(room, set()).copy()
+
+        sent_count = 0
+        failed_connections = []
+
+        for connection_id in connection_ids:
+            if connection_id in exclude_connections:
+                continue
+
+            # Connection-level deduplication check
+            if self._is_event_already_sent_to_connection(connection_id, event_id_str):
+                continue
+
+            if await self.send_to_connection(connection_id, event):
+                sent_count += 1
+            else:
+                failed_connections.append(connection_id)
+
+        # Clean up failed connections
+        for conn_id in failed_connections:
+            asyncio.create_task(self.disconnect(conn_id))
+
+        logger.debug(
+            f"Broadcast event {event_id_str} to room {room}: sent={sent_count}, failed={len(failed_connections)}"
+        )
+        return sent_count
+
+    async def send_event_to_rooms_with_deduplication(
+        self,
+        rooms: list[str],
+        event: dict,
+        exclude_connections: Optional[set[str]] = None,
+    ) -> int:
+        """
+        Send an event to multiple rooms with deduplication.
+
+        Args:
+            rooms: List of room names
+            event: Event dictionary (must have event_id)
+            exclude_connections: Connection IDs to exclude
+
+        Returns:
+            Number of unique connections message was sent to
+        """
+        # Extract event_id
+        event_id = None
+        if "event" in event and isinstance(event["event"], dict):
+            event_id = event["event"].get("event_id")
+        elif "event_id" in event:
+            event_id = event["event_id"]
+
+        if not event_id:
+            # No event_id, fall back to regular send
+            logger.warning("Event missing event_id, skipping deduplication")
+            return await self.send_to_rooms(rooms, event, exclude_connections)
+
+        event_id_str = str(event_id)
+
+        # Global deduplication check (Redis)
+        if await self._is_event_already_sent_globally(event_id_str):
+            logger.info(
+                f"Skipping duplicate event {event_id_str} (already sent globally)"
+            )
+            return 0
+
+        # Collect all unique connection IDs across rooms
+        exclude_connections = exclude_connections or set()
+        all_connection_ids: set[str] = set()
+        for room in rooms:
+            all_connection_ids.update(self._rooms.get(room, set()))
+
+        # Remove excluded connections
+        all_connection_ids -= exclude_connections
+
+        sent_count = 0
+        failed_connections = []
+
+        for connection_id in all_connection_ids:
+            # Connection-level deduplication check
+            if self._is_event_already_sent_to_connection(connection_id, event_id_str):
+                continue
+
+            if await self.send_to_connection(connection_id, event):
+                sent_count += 1
+            else:
+                failed_connections.append(connection_id)
+
+        # Clean up failed connections
+        for conn_id in failed_connections:
+            asyncio.create_task(self.disconnect(conn_id))
+
+        logger.debug(
+            f"Broadcast event {event_id_str} to {len(rooms)} rooms: sent={sent_count}, failed={len(failed_connections)}"
+        )
+        return sent_count
+
     def get_stats(self) -> dict:
         """Get manager statistics."""
         return {
@@ -472,6 +697,9 @@ class WebSocketManager:
             "rooms": {
                 room: len(connections) for room, connections in self._rooms.items()
             },
+            "sent_events_tracked": sum(
+                len(events) for events in self._sent_events.values()
+            ),
         }
 
 
