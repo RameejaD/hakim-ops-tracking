@@ -106,6 +106,45 @@ class EventPublisher:
         """Get the Redis channel for an event type."""
         return f"events:{booking_id}:{event_type.value}"
 
+    def _validate_event(self, event: BaseEvent) -> tuple[bool, Optional[str]]:
+        """
+        Validate event data before publishing.
+
+        Args:
+            event: The event to validate
+
+        Returns:
+            Tuple of (is_valid, error_message)
+        """
+        try:
+            # Pydantic validation happens during object creation,
+            # but let's do additional checks
+
+            # Ensure event_id is present
+            if not event.metadata.event_id:
+                return False, "Event ID is missing"
+
+            # Ensure event_type is valid
+            if not event.metadata.event_type:
+                return False, "Event type is missing"
+
+            # Validate event_type is in known types
+            from app.events.schemas import EVENT_TYPE_TO_SCHEMA
+
+            if EventType(event.metadata.event_type) not in EVENT_TYPE_TO_SCHEMA:
+                return False, f"Unknown event type: {event.metadata.event_type}"
+
+            # Ensure booking_id is present for most events
+            if not event.metadata.booking_id:
+                # Some events might not require booking_id, but log a warning
+                logger.warning(f"Event {event.metadata.event_type} has no booking_id")
+
+            # All checks passed
+            return True, None
+
+        except Exception as e:
+            return False, f"Validation error: {str(e)}"
+
     async def publish(
         self,
         event: BaseEvent,
@@ -125,6 +164,12 @@ class EventPublisher:
             logger.debug(
                 f"Events disabled, skipping publish: {event.metadata.event_type}"
             )
+            return False
+
+        # Validate event before publishing
+        is_valid, error_msg = self._validate_event(event)
+        if not is_valid:
+            logger.error(f"Event validation failed: {error_msg}")
             return False
 
         try:
@@ -160,24 +205,13 @@ class EventPublisher:
         try:
             client = await get_redis_client()
 
-            # Publish to event-specific channel
-            channel = self._get_redis_channel(
-                EventType(event.metadata.event_type),
-                event.metadata.booking_id,
+            # Publish once to booking-specific channel with target_rooms
+            # The Redis subscriber will distribute to all target rooms (no duplication)
+            channel = f"events:booking:{event.metadata.booking_id}"
+            receivers = await client.publish(channel, message_json)
+            logger.debug(
+                f"Published {event.metadata.event_type} to '{channel}' with {len(target_rooms or [])} target rooms: {receivers} receivers"
             )
-            await client.publish(channel, message_json)
-
-            # Also publish to a global events channel for the booking
-            global_channel = f"events:booking:{event.metadata.booking_id}"
-            await client.publish(global_channel, message_json)
-
-            # Publish to target rooms if specified
-            if target_rooms:
-                for room in target_rooms:
-                    room_channel = f"room:{room}"
-                    await client.publish(room_channel, message_json)
-
-            logger.debug(f"Published event to Redis: {event.metadata.event_type}")
             return True
 
         except Exception as e:
@@ -321,42 +355,94 @@ async def determine_target_rooms(
     """
     rooms = []
 
-    # Per-booking rooms
+    # Per-booking rooms based on event types
+    # Events that go to all parties (customer + driver)
     if event_type in [
         EventType.BOOKING_STATUS_CHANGED,
-        EventType.DRIVER_STEP_UPDATED,
+        EventType.BOOKING_CREATED,
         EventType.DRIVER_LOCATION_UPDATED,
+        EventType.SERVICE_STARTED,
+        EventType.SERVICE_IN_PROGRESS,
+        EventType.SERVICE_COMPLETED,
+        EventType.DRIVER_ARRIVED,
+        EventType.PAYMENT_CONFIRMED,
+        EventType.PAYMENT_FAILED,
     ]:
         # Broadcast to all parties for this booking
         rooms.append(f"booking:{booking_id}:all")
+
+    # Driver step events - send to customer and driver separately
+    elif event_type == EventType.DRIVER_STEP_UPDATED:
+        rooms.append(f"booking:{booking_id}:customer")
+        rooms.append(f"booking:{booking_id}:driver")
+
+    # Events for customer only
     elif event_type in [
         EventType.QUOTATION_SENT,
         EventType.APPROVAL_PRICE_REQUESTED,
+        EventType.APPROVAL_REQUESTED,
+        EventType.INSPECTION_STARTED,
+        EventType.INSPECTION_IMAGE_UPLOADED,
+        EventType.PAYMENT_INITIATED,
     ]:
-        # Customer-specific
+        # Customer-specific events
         rooms.append(f"booking:{booking_id}:customer")
+
+    # Events for driver only
     elif event_type in [
+        EventType.DISPATCH_CREATED,
+        EventType.DISPATCH_ACCEPTED,
         EventType.QUOTATION_APPROVED,
         EventType.QUOTATION_REVISION_REQUESTED,
         EventType.APPROVAL_PRICE_RESPONSE,
+        EventType.APPROVAL_RESPONSE,
     ]:
-        # Driver-specific
+        # Driver-specific events
         rooms.append(f"booking:{booking_id}:driver")
+
+    # Admin-only events (exceptions, issues)
+    elif event_type in [
+        EventType.CUSTOMER_NOT_AVAILABLE,
+        EventType.DISPATCH_REJECTED,
+        EventType.DISPATCH_CANCELLED,
+    ]:
+        # Only admin should see these events initially
+        pass  # Will be added to admin rooms below
+
+    # Rating events (admin only)
+    elif event_type in [EventType.BOOKING_RATING_SUBMITTED]:
+        # Admin dashboard only
+        pass  # Will be added to admin rooms below
+
     else:
-        # Default to all parties
+        # Default to all parties for unknown event types
         rooms.append(f"booking:{booking_id}:all")
 
     # Admin dashboard rooms
     if include_admin:
         if event_type.value.startswith("booking."):
             rooms.append("admin:dashboard:bookings")
+        elif event_type.value.startswith("dispatch."):
+            rooms.append(
+                "admin:dashboard:bookings"
+            )  # Dispatch events to bookings dashboard
         elif event_type.value.startswith("approval."):
             rooms.append("admin:dashboard:approvals")
         elif event_type.value.startswith("driver."):
-            rooms.append("admin:dashboard:drivers")
+            # Driver events go to both dashboards
+            rooms.append("admin:dashboard:bookings")  # Admin monitors booking progress
+            rooms.append("admin:dashboard:drivers")  # Admin monitors driver activity
         elif event_type.value.startswith("payment."):
             rooms.append(
                 "admin:dashboard:bookings"
-            )  # Payment updates go to bookings dashboard
+            )  # Payment updates to bookings dashboard
+        elif event_type.value.startswith("inspection."):
+            rooms.append(
+                "admin:dashboard:bookings"
+            )  # Inspection events to bookings dashboard
+        elif event_type.value.startswith("service."):
+            rooms.append(
+                "admin:dashboard:bookings"
+            )  # Service events to bookings dashboard
 
     return rooms

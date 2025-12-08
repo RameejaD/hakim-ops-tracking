@@ -41,8 +41,29 @@ class EventType(str, Enum):
     APPROVAL_PRICE_RESPONSE = "approval.price_response"
 
     # Payment events
+    PAYMENT_INITIATED = "payment.initiated"
     PAYMENT_CONFIRMED = "payment.confirmed"
     PAYMENT_FAILED = "payment.failed"
+
+    # Service lifecycle events
+    SERVICE_IN_PROGRESS = "service.in_progress"
+
+    # Driver arrival events
+    DRIVER_ARRIVED = "driver.arrived"
+
+    # Inspection events
+    INSPECTION_STARTED = "inspection.started"
+    INSPECTION_IMAGE_UPLOADED = "inspection.image_uploaded"
+
+    # Approval events (extended)
+    APPROVAL_REQUESTED = "approval.requested"
+    APPROVAL_RESPONSE = "approval.response"
+
+    # Rating events
+    BOOKING_RATING_SUBMITTED = "booking.rating_submitted"
+
+    # Exception events
+    CUSTOMER_NOT_AVAILABLE = "customer.not_available"
 
 
 class ActorRole(str, Enum):
@@ -369,15 +390,40 @@ class ApprovalPriceResponseEvent(BaseEvent):
 # =============================================================================
 
 
+class PaymentInitiatedData(BaseModel):
+    """Data payload for payment.initiated event."""
+
+    payment_id: UUID = Field(..., description="Payment transaction ID")
+    order_id: str = Field(..., description="Unique order ID for payment gateway")
+    reference_id: Optional[str] = Field(
+        None, description="Booking reference if available"
+    )
+    amount: Decimal = Field(..., description="Payment amount")
+    currency: str = Field(default="SAR", description="Payment currency")
+    payment_method: str = Field(..., description="fastpay, card, cash")
+    payment_url: Optional[str] = Field(
+        None, description="Payment gateway URL for customer"
+    )
+    initiated_at: datetime = Field(..., description="Payment initiation timestamp")
+
+
+class PaymentInitiatedEvent(BaseEvent):
+    """Event emitted when payment is initiated."""
+
+    data: PaymentInitiatedData = Field(..., description="Payment initiation data")
+
+
 class PaymentConfirmedData(BaseModel):
     """Data payload for payment.confirmed event."""
 
     payment_id: UUID = Field(..., description="Payment transaction ID")
+    order_id: str = Field(..., description="Order ID from payment gateway")
     reference_id: str = Field(..., description="Booking reference")
     amount: Decimal = Field(..., description="Payment amount")
-    payment_method: str = Field(..., description="cash, card, fib")
+    currency: str = Field(default="SAR", description="Payment currency")
+    payment_method: str = Field(..., description="fastpay, card, cash, fib")
     transaction_reference: Optional[str] = Field(
-        None, description="External transaction ref"
+        None, description="External transaction ref from gateway"
     )
     paid_at: datetime = Field(..., description="Payment timestamp")
 
@@ -394,13 +440,16 @@ class PaymentFailedData(BaseModel):
     payment_id: Optional[UUID] = Field(
         None, description="Payment transaction ID if available"
     )
-    reference_id: str = Field(..., description="Booking reference")
+    order_id: Optional[str] = Field(None, description="Order ID if available")
+    reference_id: Optional[str] = Field(None, description="Booking reference")
     amount: Decimal = Field(..., description="Attempted payment amount")
-    payment_method: str = Field(..., description="cash, card, fib")
+    currency: str = Field(default="SAR", description="Payment currency")
+    payment_method: str = Field(..., description="fastpay, card, cash, fib")
     failure_reason: str = Field(..., description="Reason for failure")
     error_code: Optional[str] = Field(
         None, description="Error code from payment provider"
     )
+    failed_at: datetime = Field(..., description="Failure timestamp")
 
 
 class PaymentFailedEvent(BaseEvent):
@@ -410,23 +459,242 @@ class PaymentFailedEvent(BaseEvent):
 
 
 # =============================================================================
+# Service Lifecycle Events
+# =============================================================================
+
+
+class ServiceInProgressData(BaseModel):
+    """Data payload for service.in_progress event."""
+
+    reference_id: str = Field(..., description="Booking reference")
+    driver_id: UUID = Field(..., description="Driver/technician ID")
+    service_type: str = Field(..., description="Type of service being performed")
+    started_at: datetime = Field(..., description="Service start timestamp")
+    estimated_completion: Optional[datetime] = Field(
+        None, description="Estimated completion time"
+    )
+    current_step: Optional[str] = Field(None, description="Current workflow step")
+
+
+class ServiceInProgressEvent(BaseEvent):
+    """Event emitted when service work begins."""
+
+    data: ServiceInProgressData = Field(..., description="Service progress data")
+
+
+# =============================================================================
+# Driver Arrival Events
+# =============================================================================
+
+
+class DriverArrivedData(BaseModel):
+    """Data payload for driver.arrived event."""
+
+    reference_id: str = Field(..., description="Booking reference")
+    driver_id: UUID = Field(..., description="Driver/technician ID")
+    driver_name: str = Field(..., description="Driver name")
+    location: LocationCoordinates = Field(..., description="Arrival location")
+    arrived_at: datetime = Field(..., description="Arrival timestamp")
+    travel_time_minutes: Optional[int] = Field(
+        None, description="Actual travel time from assignment"
+    )
+
+
+class DriverArrivedEvent(BaseEvent):
+    """Event emitted when driver arrives at customer location."""
+
+    data: DriverArrivedData = Field(..., description="Driver arrival data")
+
+
+# =============================================================================
+# Inspection Events
+# =============================================================================
+
+
+class InspectionStartedData(BaseModel):
+    """Data payload for inspection.started event."""
+
+    inspection_id: UUID = Field(..., description="Inspection ID")
+    reference_id: str = Field(..., description="Booking reference")
+    driver_id: UUID = Field(..., description="Driver/technician ID")
+    inspection_type: str = Field(..., description="Type of inspection")
+    started_at: datetime = Field(..., description="Inspection start timestamp")
+
+
+class InspectionStartedEvent(BaseEvent):
+    """Event emitted when driver begins vehicle inspection."""
+
+    data: InspectionStartedData = Field(..., description="Inspection start data")
+
+
+class InspectionImageUploadedData(BaseModel):
+    """Data payload for inspection.image_uploaded event."""
+
+    inspection_id: UUID = Field(..., description="Inspection ID")
+    reference_id: str = Field(..., description="Booking reference")
+    image_id: UUID = Field(..., description="Unique image ID")
+    image_url: str = Field(..., description="Public URL to access image")
+    s3_key: str = Field(..., description="S3 object key")
+    image_type: str = Field(
+        ..., description="Image category: front, back, left, right, interior, damage"
+    )
+    uploaded_by: UUID = Field(..., description="Driver who uploaded")
+    uploaded_at: datetime = Field(..., description="Upload timestamp")
+    file_size_bytes: Optional[int] = Field(None, description="File size")
+
+
+class InspectionImageUploadedEvent(BaseEvent):
+    """Event emitted when inspection photo is uploaded."""
+
+    data: InspectionImageUploadedData = Field(..., description="Image upload data")
+
+
+# =============================================================================
+# Extended Approval Events
+# =============================================================================
+
+
+class ApprovalRequestedData(BaseModel):
+    """Data payload for approval.requested event (general approval)."""
+
+    approval_id: UUID = Field(..., description="Approval request ID")
+    reference_id: str = Field(..., description="Booking reference")
+    approval_type: str = Field(
+        ..., description="inspection, price_change, additional_service"
+    )
+    estimated_price: Optional[Decimal] = Field(
+        None, description="Estimated or additional price"
+    )
+    inspection_notes: Optional[str] = Field(None, description="Inspection findings")
+    images: List[str] = Field(default=[], description="Supporting image URLs")
+    requested_by: UUID = Field(..., description="Driver who requested")
+    requested_at: datetime = Field(..., description="Request timestamp")
+    expires_at: datetime = Field(..., description="Expiration timestamp (30 min)")
+    timeout_minutes: int = Field(default=30, description="Minutes until timeout")
+
+
+class ApprovalRequestedEvent(BaseEvent):
+    """Event emitted when driver requests customer approval."""
+
+    data: ApprovalRequestedData = Field(..., description="Approval request data")
+
+
+class ApprovalResponseData(BaseModel):
+    """Data payload for approval.response event."""
+
+    approval_id: UUID = Field(..., description="Approval request ID")
+    reference_id: str = Field(..., description="Booking reference")
+    approval_type: str = Field(..., description="Type of approval")
+    status: str = Field(..., description="approved or rejected")
+    approved: bool = Field(..., description="Whether approved")
+    responded_by: UUID = Field(..., description="Customer/admin who responded")
+    response_notes: Optional[str] = Field(None, description="Response notes")
+    responded_at: datetime = Field(..., description="Response timestamp")
+    final_price: Optional[Decimal] = Field(None, description="Final agreed price")
+
+
+class ApprovalResponseEvent(BaseEvent):
+    """Event emitted when customer responds to approval request."""
+
+    data: ApprovalResponseData = Field(..., description="Approval response data")
+
+
+# =============================================================================
+# Rating Events
+# =============================================================================
+
+
+class BookingRatingSubmittedData(BaseModel):
+    """Data payload for booking.rating_submitted event."""
+
+    rating_id: UUID = Field(..., description="Rating ID")
+    reference_id: str = Field(..., description="Booking reference")
+    rating_score: int = Field(..., ge=1, le=5, description="Rating score 1-5")
+    review_text: Optional[str] = Field(None, description="Customer review text")
+    driver_id: UUID = Field(..., description="Driver/technician being rated")
+    rated_by: UUID = Field(..., description="Customer who submitted rating")
+    submitted_at: datetime = Field(..., description="Rating submission timestamp")
+    service_quality: Optional[int] = Field(
+        None, ge=1, le=5, description="Service quality rating"
+    )
+    timeliness: Optional[int] = Field(None, ge=1, le=5, description="Timeliness rating")
+    professionalism: Optional[int] = Field(
+        None, ge=1, le=5, description="Professionalism rating"
+    )
+
+
+class BookingRatingSubmittedEvent(BaseEvent):
+    """Event emitted when customer submits booking rating."""
+
+    data: BookingRatingSubmittedData = Field(..., description="Rating data")
+
+
+# =============================================================================
+# Exception Events
+# =============================================================================
+
+
+class CustomerNotAvailableData(BaseModel):
+    """Data payload for customer.not_available event."""
+
+    reference_id: str = Field(..., description="Booking reference")
+    driver_id: UUID = Field(..., description="Driver/technician ID")
+    location: LocationCoordinates = Field(..., description="Arrival location")
+    reported_at: datetime = Field(..., description="Report timestamp")
+    wait_time_minutes: Optional[int] = Field(None, description="How long driver waited")
+    contact_attempts: int = Field(
+        default=0, description="Number of contact attempts made"
+    )
+    notes: Optional[str] = Field(None, description="Driver notes")
+    next_action: Optional[str] = Field(
+        None, description="Recommended next action: reschedule, cancel, wait"
+    )
+
+
+class CustomerNotAvailableEvent(BaseEvent):
+    """Event emitted when customer is not available at location."""
+
+    data: CustomerNotAvailableData = Field(..., description="Customer unavailable data")
+
+
+# =============================================================================
 # Event Factory
 # =============================================================================
 
 EVENT_TYPE_TO_SCHEMA = {
+    # Booking events
     EventType.BOOKING_CREATED: BookingCreatedEvent,
     EventType.BOOKING_STATUS_CHANGED: BookingStatusChangedEvent,
     EventType.BOOKING_CANCELLED: BookingCancelledEvent,
     EventType.BOOKING_TECHNICIAN_ASSIGNED: BookingTechnicianAssignedEvent,
+    # Driver step events
     EventType.DRIVER_STEP_UPDATED: DriverStepUpdatedEvent,
     EventType.DRIVER_LOCATION_UPDATED: DriverLocationUpdatedEvent,
+    # Quotation events
     EventType.QUOTATION_SENT: QuotationSentEvent,
     EventType.QUOTATION_APPROVED: QuotationApprovedEvent,
     EventType.QUOTATION_REVISION_REQUESTED: QuotationRevisionRequestedEvent,
+    # Approval events (price-specific)
     EventType.APPROVAL_PRICE_REQUESTED: ApprovalPriceRequestedEvent,
     EventType.APPROVAL_PRICE_RESPONSE: ApprovalPriceResponseEvent,
+    # Payment events
+    EventType.PAYMENT_INITIATED: PaymentInitiatedEvent,
     EventType.PAYMENT_CONFIRMED: PaymentConfirmedEvent,
     EventType.PAYMENT_FAILED: PaymentFailedEvent,
+    # Service lifecycle events
+    EventType.SERVICE_IN_PROGRESS: ServiceInProgressEvent,
+    # Driver arrival events
+    EventType.DRIVER_ARRIVED: DriverArrivedEvent,
+    # Inspection events
+    EventType.INSPECTION_STARTED: InspectionStartedEvent,
+    EventType.INSPECTION_IMAGE_UPLOADED: InspectionImageUploadedEvent,
+    # Approval events (general)
+    EventType.APPROVAL_REQUESTED: ApprovalRequestedEvent,
+    EventType.APPROVAL_RESPONSE: ApprovalResponseEvent,
+    # Rating events
+    EventType.BOOKING_RATING_SUBMITTED: BookingRatingSubmittedEvent,
+    # Exception events
+    EventType.CUSTOMER_NOT_AVAILABLE: CustomerNotAvailableEvent,
 }
 
 

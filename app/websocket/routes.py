@@ -182,6 +182,7 @@ async def admin_dashboard_websocket(
             "admin:dashboard:bookings",
             "admin:dashboard:approvals",
             "admin:dashboard:dispatches",
+            "admin:dashboard:drivers",
         ]
 
     manager = get_websocket_manager()

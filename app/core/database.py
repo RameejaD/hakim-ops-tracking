@@ -32,12 +32,17 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """
     Dependency to get database session.
     """
-    session = AsyncSessionLocal()
-    try:
-        yield session
-        await session.commit()
-    except Exception:
-        await session.rollback()
-        raise
-    finally:
-        await session.close()
+    # pyrefly: ignore  # bad-context-manager
+    async with AsyncSessionLocal() as session:
+        try:
+            # pyrefly: ignore  # invalid-yield
+            yield session
+            # pyrefly: ignore  # missing-attribute
+            await session.commit()
+        except Exception:
+            # pyrefly: ignore  # missing-attribute
+            await session.rollback()
+            raise
+        finally:
+            # pyrefly: ignore  # missing-attribute
+            await session.close()

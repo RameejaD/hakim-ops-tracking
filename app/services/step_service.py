@@ -62,17 +62,21 @@ class StepService:
         if not steps_config:
             raise ValueError(f"Unknown service type: {service_type}")
 
-        # Check if steps already exist
-        existing = await self.db.execute(
+        # Check which steps already exist
+        existing_result = await self.db.execute(
             select(DriverStep).where(DriverStep.booking_id == booking_id)
         )
-        if existing.scalars().first():
-            logger.warning(f"Steps already exist for booking {booking_id}")
-            return await self.get_steps(booking_id)
+        existing_steps = existing_result.scalars().all()
+        existing_step_names = {step.step_name for step in existing_steps}
 
-        # Create all steps
+        # If drive_to_location exists, skip it (it was created on accept)
+        # Create remaining steps
         created_steps = []
         for step_config in steps_config:
+            # Skip if this step already exists
+            if step_config["name"] in existing_step_names:
+                logger.debug(f"Step {step_config['name']} already exists, skipping")
+                continue
             step = DriverStep(
                 booking_id=booking_id,
                 service_type=service_type.value,
@@ -96,6 +100,91 @@ class StepService:
 
         logger.info(f"Initialized {len(created_steps)} steps for booking {booking_id}")
         return created_steps
+
+    async def initialize_drive_step(
+        self,
+        booking_id: UUID,
+        service_type: ServiceType,
+        driver_id: UUID,
+    ) -> DriverStep:
+        """
+        Initialize only the drive_to_location step when driver accepts dispatch.
+
+        This is the first step that happens before driver starts full service.
+
+        Args:
+            booking_id: The booking ID
+            service_type: Type of service
+            driver_id: Assigned driver ID
+
+        Returns:
+            Created drive_to_location DriverStep
+        """
+        # Check if drive step already exists
+        existing = await self.db.execute(
+            select(DriverStep).where(
+                and_(
+                    DriverStep.booking_id == booking_id,
+                    DriverStep.step_name == "drive_to_location",
+                )
+            )
+        )
+        existing_step = existing.scalars().first()
+        if existing_step:
+            logger.warning(f"Drive step already exists for booking {booking_id}")
+            return existing_step
+
+        # Get the drive_to_location step config
+        steps_config = SERVICE_TYPE_STEPS.get(service_type, [])
+        drive_step_config = next(
+            (s for s in steps_config if s["name"] == "drive_to_location"), None
+        )
+
+        if not drive_step_config:
+            raise ValueError(
+                f"drive_to_location step not found for service type: {service_type}"
+            )
+
+        # Create only the drive step
+        step = DriverStep(
+            booking_id=booking_id,
+            service_type=service_type.value,
+            step_name=drive_step_config["name"],
+            step_display_name=drive_step_config["display_name"],
+            step_order=drive_step_config["order"],
+            status=StepStatus.IN_PROGRESS.value,  # Auto-start this step
+            driver_id=driver_id,
+            step_data={
+                "requires_approval": drive_step_config.get("requires_approval", False)
+            },
+        )
+        self.db.add(step)
+        await self.db.commit()
+        await self.db.refresh(step)
+
+        logger.info(f"Initialized drive_to_location step for booking {booking_id}")
+
+        # Publish step updated event
+        await publish_event(
+            event_type=EventType.DRIVER_STEP_UPDATED,
+            booking_id=booking_id,
+            actor_id=driver_id,
+            actor_role=ActorRole.DRIVER,
+            data={
+                "step_id": str(step.step_id),
+                "step_name": step.step_name,
+                "step_display_name": step.step_display_name,
+                "status": step.status,
+                "step_order": step.step_order,
+            },
+            target_rooms=await determine_target_rooms(
+                booking_id=booking_id,
+                event_type=EventType.DRIVER_STEP_UPDATED,
+                include_admin=True,
+            ),
+        )
+
+        return step
 
     async def get_steps(self, booking_id: UUID) -> list[DriverStep]:
         """Get all steps for a booking ordered by step_order."""

@@ -10,6 +10,7 @@ from app.api.router import router as api_router
 from app.core.config import settings
 from app.websocket import websocket_router, start_redis_listener, stop_redis_listener
 from app.consumers import start_sqs_consumer, stop_sqs_consumer
+from app.services.approval_timeout_service import get_approval_timeout_service
 
 
 # Get logger for this module
@@ -39,10 +40,48 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Failed to start SQS consumer: {e}")
 
+    # Start approval timeout service
+    try:
+        timeout_service = get_approval_timeout_service()
+        await timeout_service.start()
+        logger.info("Approval timeout service started")
+    except Exception as e:
+        logger.warning(f"Failed to start approval timeout service: {e}")
+
+    # Register WebSocket handlers
+    try:
+        from app.websocket.manager import get_websocket_manager
+        from app.services.location_service import LocationService
+        from app.core.database import AsyncSessionLocal
+
+        ws_manager = get_websocket_manager()
+
+        # Create a wrapper for location update handler that provides database session
+        async def location_update_handler(conn_info, data: dict):
+            """Wrapper to provide database session to location service."""
+            # pyrefly: ignore  # bad-context-manager
+            async with AsyncSessionLocal() as db:
+                location_service = LocationService(db)
+                await location_service.handle_websocket_location_update(conn_info, data)
+
+        # Register the handler for 'location_update' messages
+        ws_manager.register_handler("location_update", location_update_handler)
+
+        logger.info("✅ WebSocket location_update handler registered")
+    except Exception as e:
+        logger.warning(f"Failed to register WebSocket handlers: {e}")
+
     yield
 
     # Shutdown
     logger.info("Application shutting down")
+
+    # Stop approval timeout service
+    try:
+        timeout_service = get_approval_timeout_service()
+        await timeout_service.stop()
+    except Exception as e:
+        logger.warning(f"Error stopping approval timeout service: {e}")
 
     # Stop SQS consumer
     try:

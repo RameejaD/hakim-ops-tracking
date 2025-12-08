@@ -14,6 +14,7 @@ from app.models.approvals import (
     ApprovalType,
     ApprovalStatus,
 )
+from app.models.location_tracking import LocationUpdate
 
 __all__ = [
     "BookingEvent",
@@ -24,4 +25,5 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalType",
     "ApprovalStatus",
+    "LocationUpdate",
 ]
