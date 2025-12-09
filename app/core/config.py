@@ -56,6 +56,12 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
+BOOKING_ENGAGEMENT_BASE_URL = (
+    "http://127.0.0.1:8002/bookings/v1"
+    if settings.ENVIRONMENT == "local"
+    else "http://hakim-booking-engagement:8002/bookings/v1"
+)
+
 
 def get_settings() -> Settings:
     """Get settings instance."""

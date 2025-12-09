@@ -209,6 +209,74 @@ class StepService:
 
         return created_steps
 
+    async def initialize_steps_pending(
+        self,
+        booking_id: UUID,
+        service_type: ServiceType,
+        driver_id: UUID,
+    ) -> list[DriverStep]:
+        """
+        Initialize ALL workflow steps as PENDING for scheduled bookings.
+
+        This allows driver to see the full workflow before starting.
+        Driver will click on drive_to_location to start the dispatch.
+
+        Args:
+            booking_id: The booking ID
+            service_type: Type of service
+            driver_id: Assigned driver ID
+
+        Returns:
+            List of all created DriverStep records (all PENDING)
+        """
+        # Check if steps already exist
+        existing_result = await self.db.execute(
+            select(DriverStep).where(DriverStep.booking_id == booking_id)
+        )
+        existing_steps = existing_result.scalars().all()
+
+        if existing_steps:
+            logger.info(
+                f"Steps already exist for booking {booking_id}, returning existing"
+            )
+            return list(existing_steps)
+
+        # Get all steps config for this service type
+        steps_config = SERVICE_TYPE_STEPS.get(service_type, [])
+
+        if not steps_config:
+            raise ValueError(f"Unknown service type: {service_type}")
+
+        # Create ALL steps as PENDING
+        created_steps = []
+        for step_config in steps_config:
+            step = DriverStep(
+                booking_id=booking_id,
+                service_type=service_type.value,
+                step_name=step_config["name"],
+                step_display_name=step_config["display_name"],
+                step_order=step_config["order"],
+                status=StepStatus.PENDING.value,  # All PENDING
+                driver_id=driver_id,
+                step_data={
+                    "requires_approval": step_config.get("requires_approval", False)
+                },
+            )
+            self.db.add(step)
+            created_steps.append(step)
+
+        await self.db.commit()
+
+        # Refresh all steps to get generated IDs
+        for step in created_steps:
+            await self.db.refresh(step)
+
+        logger.info(
+            f"Initialized all {len(created_steps)} PENDING steps for booking {booking_id}"
+        )
+
+        return created_steps
+
     async def get_steps(self, booking_id: UUID) -> list[DriverStep]:
         """Get all steps for a booking ordered by step_order."""
         result = await self.db.execute(
