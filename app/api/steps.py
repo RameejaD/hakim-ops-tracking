@@ -118,17 +118,17 @@ def get_actor_role(user: dict) -> ActorRole:
 
 @router.post(
     "/steps/initialize-drive",
-    response_model=StepResponse,
+    response_model=List[StepResponse],
     status_code=status.HTTP_201_CREATED,
-    summary="Initialize drive step when driver accepts",
-    description="Create only the drive_to_location step when driver accepts dispatch.",
+    summary="Initialize all workflow steps when driver starts",
+    description="Create all workflow steps when driver STARTS dispatch (not accept). The drive_to_location step is auto-started (IN_PROGRESS), while all other steps are set to PENDING. This shows customer 'van on the way' status.",
 )
 async def initialize_drive_step(
     request: InitializeStepsRequest,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    """Initialize only the drive_to_location step when driver accepts."""
+    """Initialize all workflow steps when driver starts dispatch. Returns all steps."""
     try:
         service_type = ServiceType(request.service_type)
     except ValueError:
@@ -140,36 +140,39 @@ async def initialize_drive_step(
     service = get_step_service(db)
 
     try:
-        step = await service.initialize_drive_step(
+        steps = await service.initialize_drive_step(
             booking_id=request.booking_id,
             service_type=service_type,
             driver_id=request.driver_id,
         )
 
-        return StepResponse(
-            step_id=step.step_id,
-            booking_id=step.booking_id,
-            service_type=step.service_type,
-            step_name=step.step_name,
-            step_display_name=step.step_display_name,
-            step_order=step.step_order,
-            status=step.status,
-            started_at=step.started_at,
-            completed_at=step.completed_at,
-            driver_id=step.driver_id,
-            metadata=step.step_data,
-            requires_approval=step.step_data.get("requires_approval", False)
-            if step.step_data
-            else False,
-            created_at=step.created_at,
-            updated_at=step.updated_at,
-        )
+        return [
+            StepResponse(
+                step_id=s.step_id,
+                booking_id=s.booking_id,
+                service_type=s.service_type,
+                step_name=s.step_name,
+                step_display_name=s.step_display_name,
+                step_order=s.step_order,
+                status=s.status,
+                started_at=s.started_at,
+                completed_at=s.completed_at,
+                driver_id=s.driver_id,
+                metadata=s.step_data,
+                requires_approval=s.step_data.get("requires_approval", False)
+                if s.step_data
+                else False,
+                created_at=s.created_at,
+                updated_at=s.updated_at,
+            )
+            for s in steps
+        ]
 
     except Exception as e:
-        logger.error(f"Error initializing drive step: {e}", exc_info=True)
+        logger.error(f"Error initializing steps: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to initialize drive step: {str(e)}",
+            detail=f"Failed to initialize steps: {str(e)}",
         )
 
 
@@ -177,15 +180,15 @@ async def initialize_drive_step(
     "/steps/initialize",
     response_model=List[StepResponse],
     status_code=status.HTTP_201_CREATED,
-    summary="Initialize remaining service steps",
-    description="Create remaining workflow steps when driver starts service. Skips drive_to_location if it exists.",
+    summary="Initialize workflow steps (legacy/fallback)",
+    description="Create workflow steps if they don't exist. This is now a fallback endpoint since all steps are created when driver accepts dispatch. Skips any steps that already exist.",
 )
 async def initialize_steps(
     request: InitializeStepsRequest,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    """Initialize workflow steps for a booking."""
+    """Initialize workflow steps for a booking (legacy/fallback - steps should already exist from accept)."""
     try:
         service_type = ServiceType(request.service_type)
     except ValueError:
