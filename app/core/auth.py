@@ -60,3 +60,20 @@ def get_current_user(
         The decoded user information from the token
     """
     return decode_token(credentials.credentials)
+
+
+def get_current_user_with_auth(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+):
+    """
+    Dependency to get the current authenticated user and the Authorization header.
+
+    Args:
+        credentials: HTTP Bearer credentials from the request
+
+    Returns:
+        Tuple of (user_dict, authorization_header)
+    """
+    user = decode_token(credentials.credentials)
+    auth_header = f"Bearer {credentials.credentials}"
+    return user, auth_header
