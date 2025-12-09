@@ -7,12 +7,14 @@ from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, get_current_user_with_auth
+from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
 from app.services.step_service import get_step_service
 from app.models.driver_steps import ServiceType
 from app.events import ActorRole
@@ -113,6 +115,94 @@ def get_actor_role(user: dict) -> ActorRole:
         return ActorRole.TOW_DRIVER
 
     return ActorRole.CUSTOMER
+
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+
+async def handle_first_step_start(
+    booking_id: UUID,
+    step,
+    authorization: str,
+    db: AsyncSession,
+) -> None:
+    """
+    Handle starting the first step (drive_to_location) for scheduled bookings.
+
+    This function:
+    1. Calls booking-engagement to start the dispatch (ACCEPTED → IN_PROGRESS)
+    2. Emits service.started event
+    3. Updates booking status to in_progress
+
+    This is called automatically when driver starts step 1 (step_order=1) via update_step.
+    For quick service, this is already done on accept, so this is only for scheduled bookings.
+
+    Args:
+        booking_id: The booking ID
+        step: The step object (should be drive_to_location with order=1)
+        authorization: The authorization header (Bearer token)
+        db: Database session
+
+    Raises:
+        HTTPException: If dispatch start fails
+    """
+    # Only proceed if this is step 1 (drive_to_location)
+    if step.step_order != 1:
+        return
+
+    # Only proceed if step name is drive_to_location
+    if step.step_name != "drive_to_location":
+        logger.warning(
+            f"Step order 1 is not drive_to_location for booking {booking_id}, "
+            f"got {step.step_name}. Skipping dispatch start."
+        )
+        return
+
+    logger.info(
+        f"Starting first step (drive_to_location) for booking {booking_id}. "
+        f"Will trigger dispatch start."
+    )
+
+    # Call booking-engagement to start dispatch
+    dispatch_url = (
+        f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}/start"
+    )
+    logger.info(f"Calling booking-engagement at URL: {dispatch_url}")
+
+    try:
+        async with httpx.AsyncClient() as client:
+            # Call endpoint that finds dispatch by booking and starts it
+            response = await client.post(
+                dispatch_url,
+                headers={"Authorization": authorization},
+                timeout=10.0,
+            )
+            if response.status_code not in (200, 201):
+                logger.error(
+                    f"Failed to start dispatch for booking {booking_id}: "
+                    f"{response.status_code} - {response.text}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to start dispatch: {response.text}",
+                )
+
+            logger.info(
+                f"Successfully started dispatch for booking {booking_id}. "
+                f"Dispatch is now IN_PROGRESS, service.started event emitted."
+            )
+
+    except httpx.HTTPError as e:
+        logger.error(
+            f"HTTP error calling booking-engagement to start dispatch "
+            f"for booking {booking_id}: {e}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to communicate with booking service to start dispatch",
+        )
 
 
 # =============================================================================
@@ -295,16 +385,28 @@ async def get_current_step(
     "/bookings/{booking_id}/steps/{step_id}",
     response_model=StepResponse,
     summary="Update step status",
-    description="Start, complete, or skip a step. Publishes real-time events.",
+    description="Start, complete, or skip a step. Publishes real-time events. When starting step 1 (drive_to_location), automatically starts the dispatch.",
 )
 async def update_step(
     booking_id: UUID,
     step_id: UUID,
     request: UpdateStepRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    user_auth: tuple = Depends(get_current_user_with_auth),
 ):
-    """Update step status (start/complete/skip)."""
+    """
+    Update step status (start/complete/skip).
+
+    Special behavior for step 1 (drive_to_location):
+    - When starting step 1, automatically calls booking-engagement to start the dispatch
+    - This transitions dispatch from ACCEPTED → IN_PROGRESS
+    - Emits service.started event
+    - Updates booking status to in_progress
+
+    This handles scheduled bookings where driver accepts (creates PENDING steps),
+    then clicks "Drive to location" to actually start the service.
+    """
+    current_user, authorization = user_auth
     service = get_step_service(db)
     actor_id = UUID(current_user.get("sub"))
     actor_role = get_actor_role(current_user)
@@ -315,13 +417,31 @@ async def update_step(
 
     try:
         if request.action == "start":
+            # Check if this is step 1 to determine if we should skip the step event
+            # (service.started event is more important and will be emitted instead)
+            step_to_check = await service._get_step(booking_id, step_id)
+            is_first_step = step_to_check.step_order == 1
+
             step = await service.start_step(
                 booking_id=booking_id,
                 step_id=step_id,
                 actor_id=actor_id,
                 actor_role=actor_role,
                 metadata=metadata,
+                skip_event=is_first_step,  # Skip driver.step_updated for step 1
             )
+
+            # If this is step 1 (drive_to_location), start the dispatch
+            # This handles scheduled bookings where steps are created as PENDING on accept
+            # This will emit service.started event which is more comprehensive
+            if is_first_step:
+                await handle_first_step_start(
+                    booking_id=booking_id,
+                    step=step,
+                    authorization=authorization,
+                    db=db,
+                )
+
         elif request.action == "complete":
             step = await service.complete_step(
                 booking_id=booking_id,
@@ -415,123 +535,3 @@ async def update_step_metadata(
 
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-
-
-# @router.post(
-#     "/steps/{step_id}/start-drive",
-#     response_model=StepResponse,
-#     summary="Start drive_to_location step for scheduled bookings",
-#     description="Start drive_to_location step which also starts the dispatch (ACCEPTED → IN_PROGRESS). This endpoint is for scheduled bookings where steps were created as PENDING on accept. For quick service bookings, this step is auto-started on accept.",
-# )
-# async def start_drive_to_location(
-#     step_id: UUID,
-#     booking_id: UUID,
-#     db: AsyncSession = Depends(get_db),
-#     user_auth: tuple = Depends(get_current_user_with_auth),
-# ):
-#     """
-#     Start drive_to_location step for scheduled bookings.
-
-#     This endpoint:
-#     1. Verifies the step is drive_to_location
-#     2. Calls booking-engagement to start the dispatch (ACCEPTED → IN_PROGRESS)
-#     3. Starts the drive_to_location step (PENDING → IN_PROGRESS)
-
-#     For quick service bookings, this step is auto-started on accept.
-#     """
-#     current_user, authorization = user_auth
-
-#     # Get the step
-#     step_service = get_step_service(db)
-#     try:
-#         step = await step_service._get_step(booking_id, step_id)
-#     except ValueError as e:
-#         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-
-#     # Verify it's drive_to_location
-#     if step.step_name != "drive_to_location":
-#         raise HTTPException(
-#             status_code=status.HTTP_400_BAD_REQUEST,
-#             detail="This endpoint is only for drive_to_location step",
-#         )
-
-#     # Verify step is PENDING
-#     if step.status != StepStatus.PENDING.value:
-#         raise HTTPException(
-#             status_code=status.HTTP_400_BAD_REQUEST,
-#             detail=f"Cannot start step in status: {step.status}. Step must be PENDING.",
-#         )
-
-#     # Call booking-engagement to start dispatch
-#     try:
-#         async with httpx.AsyncClient() as client:
-#             # Call endpoint that finds dispatch by booking and starts it
-#             response = await client.post(
-#                 f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}/start",
-#                 headers={"Authorization": authorization},
-#                 timeout=10.0,
-#             )
-#             if response.status_code not in (200, 201):
-#                 logger.error(
-#                     f"Failed to start dispatch: {response.status_code} - {response.text}"
-#                 )
-#                 raise HTTPException(
-#                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-#                     detail=f"Failed to start dispatch: {response.text}",
-#                 )
-#     except httpx.HTTPError as e:
-#         logger.error(f"HTTP error calling booking-engagement: {e}")
-#         raise HTTPException(
-#             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-#             detail="Failed to communicate with booking service",
-#         )
-
-#     # Start the step (this will also emit the step_updated event)
-#     actor_id = UUID(current_user.get("sub"))
-#     actor_role = get_actor_role(current_user)
-
-#     try:
-#         # Update step directly (bypass previous step validation for first step)
-#         from datetime import timezone
-
-#         step.status = StepStatus.IN_PROGRESS.value
-#         step.started_at = datetime.now(timezone.utc)
-
-#         await db.commit()
-#         await db.refresh(step)
-
-#         # Publish event
-#         await step_service._publish_step_event(
-#             step=step,
-#             previous_status=StepStatus.PENDING.value,
-#             actor_id=actor_id,
-#             actor_role=actor_role,
-#         )
-
-#         logger.info(f"Started drive_to_location step for booking {booking_id}")
-
-#         return StepResponse(
-#             step_id=step.step_id,
-#             booking_id=step.booking_id,
-#             service_type=step.service_type,
-#             step_name=step.step_name,
-#             step_display_name=step.step_display_name,
-#             step_order=step.step_order,
-#             status=step.status,
-#             started_at=step.started_at,
-#             completed_at=step.completed_at,
-#             driver_id=step.driver_id,
-#             metadata=step.step_data,
-#             requires_approval=step.step_data.get("requires_approval", False)
-#             if step.step_data
-#             else False,
-#             created_at=step.created_at,
-#             updated_at=step.updated_at,
-#         )
-
-#     except Exception as e:
-#         logger.error(f"Error starting drive step: {e}", exc_info=True)
-#         raise HTTPException(
-#             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-#             detail=f"Failed to start drive step: {str(e)}",
-#         )

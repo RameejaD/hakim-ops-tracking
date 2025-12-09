@@ -11,6 +11,9 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str = ""
 
+    # Service URLs (can be overridden by docker-compose)
+    BOOKING_ENGAGEMENT_BASE_URL: str = ""
+
     HOST: str = "localhost"
     PORT: int = 6379
     DB: int = 0
@@ -56,11 +59,16 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-BOOKING_ENGAGEMENT_BASE_URL = (
-    "http://127.0.0.1:8002/bookings/v1"
-    if settings.ENVIRONMENT == "local"
-    else "http://hakim-booking-engagement:8002/bookings/v1"
-)
+# Service URLs based on environment
+# Use environment variables if provided (from docker-compose), otherwise fall back to defaults
+# Follows the same pattern as booking-engagement and admin services
+if settings.BOOKING_ENGAGEMENT_BASE_URL:
+    BOOKING_ENGAGEMENT_BASE_URL = settings.BOOKING_ENGAGEMENT_BASE_URL
+elif settings.ENVIRONMENT == "local":
+    BOOKING_ENGAGEMENT_BASE_URL = "http://127.0.0.1:8001/bookings/v1"
+else:
+    # Use Docker container name for internal network communication
+    BOOKING_ENGAGEMENT_BASE_URL = "http://hakim-booking-engagement:8001/bookings/v1"
 
 
 def get_settings() -> Settings:

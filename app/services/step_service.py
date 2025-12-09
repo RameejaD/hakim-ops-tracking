@@ -314,6 +314,7 @@ class StepService:
         actor_id: UUID,
         actor_role: ActorRole,
         metadata: Optional[dict] = None,
+        skip_event: bool = False,
     ) -> DriverStep:
         """
         Start a step (transition from pending to in_progress).
@@ -324,6 +325,8 @@ class StepService:
             actor_id: User starting the step
             actor_role: Role of the actor
             metadata: Optional step metadata
+            skip_event: If True, skip publishing driver.step_updated event
+                       (useful when a more significant event like service.started will be emitted)
 
         Returns:
             Updated DriverStep
@@ -362,13 +365,14 @@ class StepService:
         await self.db.commit()
         await self.db.refresh(step)
 
-        # Publish event
-        await self._publish_step_event(
-            step=step,
-            previous_status=previous_status,
-            actor_id=actor_id,
-            actor_role=actor_role,
-        )
+        # Publish event (unless skipped)
+        if not skip_event:
+            await self._publish_step_event(
+                step=step,
+                previous_status=previous_status,
+                actor_id=actor_id,
+                actor_role=actor_role,
+            )
 
         logger.info(f"Started step {step.step_name} for booking {booking_id}")
         return step
