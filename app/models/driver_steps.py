@@ -13,12 +13,22 @@ from app.core.database import Base
 
 
 class ServiceType(str, Enum):
-    """Service types with different step workflows."""
+    """
+    Service types based on routing_option (fulfillment type).
+    Price mode affects quotation/payment steps within these workflows.
+    """
 
+    # Legacy service types (kept for backward compatibility)
     GENERAL_REPAIR = "general_repair"
     QUICK_SERVICE = "quick_service"
     EMERGENCY = "emergency"
     TOW = "tow"
+
+    # New service types based on routing_option (fulfillment type)
+    HAKIM_VAN = "hakim_van"  # Mobile service van
+    HAKIM_VALET = "hakim_valet"  # Pickup, service at center, return
+    SERVICE_CENTER = "service_center"  # Customer drives to center
+    TOWING = "towing"  # Towing service (always quotation-based)
 
 
 class StepStatus(str, Enum):
@@ -31,7 +41,13 @@ class StepStatus(str, Enum):
 
 
 # Step definitions per service type
+# NOTE: For quotation-based services, quotation steps are inserted dynamically
+# based on price_mode at step initialization time
+
 SERVICE_TYPE_STEPS = {
+    # =========================================================================
+    # Legacy service types (backward compatibility)
+    # =========================================================================
     ServiceType.GENERAL_REPAIR: [
         {"order": 1, "name": "drive_to_location", "display_name": "Drive to location"},
         {"order": 2, "name": "check_car", "display_name": "Check car"},
@@ -56,21 +72,14 @@ SERVICE_TYPE_STEPS = {
     ServiceType.QUICK_SERVICE: [
         {"order": 1, "name": "drive_to_location", "display_name": "Drive to location"},
         {"order": 2, "name": "check_car", "display_name": "Check car"},
-        {"order": 3, "name": "check_inventory", "display_name": "Check Inventory"},
-        {"order": 4, "name": "fix_car", "display_name": "Fix Car"},
+        {"order": 3, "name": "fix_car", "display_name": "Fix Car"},
         {
-            "order": 5,
-            "name": "additional_price",
-            "display_name": "Additional Price",
-            "requires_approval": True,
-        },
-        {
-            "order": 6,
+            "order": 4,
             "name": "payment_collection",
             "display_name": "Payment Collection",
         },
         {
-            "order": 7,
+            "order": 5,
             "name": "car_delivered_confirmation",
             "display_name": "Car Delivered Confirmation",
         },
@@ -78,21 +87,14 @@ SERVICE_TYPE_STEPS = {
     ServiceType.EMERGENCY: [
         {"order": 1, "name": "drive_to_location", "display_name": "Drive to location"},
         {"order": 2, "name": "check_car", "display_name": "Check car"},
-        {"order": 3, "name": "check_inventory", "display_name": "Check Inventory"},
-        {"order": 4, "name": "fix_car", "display_name": "Fix Car"},
+        {"order": 3, "name": "fix_car", "display_name": "Fix Car"},
         {
-            "order": 5,
-            "name": "additional_price",
-            "display_name": "Additional Price",
-            "requires_approval": True,
-        },
-        {
-            "order": 6,
+            "order": 4,
             "name": "payment_collection",
             "display_name": "Payment Collection",
         },
         {
-            "order": 7,
+            "order": 5,
             "name": "car_delivered_confirmation",
             "display_name": "Car Delivered Confirmation",
         },
@@ -108,7 +110,165 @@ SERVICE_TYPE_STEPS = {
             "display_name": "Car Delivered Confirmation",
         },
     ],
+    # =========================================================================
+    # New service types based on routing_option
+    # =========================================================================
+    ServiceType.HAKIM_VAN: [
+        # Quotation steps inserted here if price_mode = "contact_call_centre"
+        {"order": 1, "name": "drive_to_location", "display_name": "Drive to Location"},
+        {
+            "order": 2,
+            "name": "check_car",
+            "display_name": "Check Car",
+            "requires_approval": True,
+        },
+        {"order": 3, "name": "fix_car", "display_name": "Fix Car"},
+        {
+            "order": 4,
+            "name": "payment_collection",
+            "display_name": "Payment Collection",
+        },
+        {
+            "order": 5,
+            "name": "car_delivered_confirmation",
+            "display_name": "Car Delivery",
+        },
+    ],
+    ServiceType.HAKIM_VALET: [
+        # Quotation steps inserted here if price_mode = "contact_call_centre"
+        {"order": 1, "name": "drive_to_location", "display_name": "Drive to Location"},
+        {
+            "order": 2,
+            "name": "check_car",
+            "display_name": "Check Car",
+            "requires_approval": True,
+        },
+        {
+            "order": 3,
+            "name": "deliver_to_service_center",
+            "display_name": "Deliver to Service Center",
+        },
+        {"order": 4, "name": "inspect_car", "display_name": "Inspect Car"},
+        # Additional quotation step may be inserted here for additional work
+        {"order": 5, "name": "fix_car", "display_name": "Fix Car"},
+        {
+            "order": 6,
+            "name": "return_vehicle",
+            "display_name": "Return Vehicle",
+        },
+        {
+            "order": 7,
+            "name": "payment_collection",
+            "display_name": "Payment Collection",
+        },
+        {
+            "order": 8,
+            "name": "car_delivered_confirmation",
+            "display_name": "Car Delivery",
+        },
+    ],
+    ServiceType.TOWING: [
+        # Always requires quotation (no fixed price)
+        {"order": 1, "name": "pending_quotation", "display_name": "Pending Quotation"},
+        {
+            "order": 2,
+            "name": "quotation_sent",
+            "display_name": "Quotation Sent",
+            "requires_approval": True,
+        },
+        {
+            "order": 3,
+            "name": "quotation_approved",
+            "display_name": "Quotation Approved",
+        },
+        {"order": 4, "name": "drive_to_location", "display_name": "Drive to Location"},
+        {
+            "order": 5,
+            "name": "check_car",
+            "display_name": "Check Car",
+            "requires_approval": True,
+        },
+        {"order": 6, "name": "towing", "display_name": "Towing"},
+        {
+            "order": 7,
+            "name": "car_delivered_confirmation",
+            "display_name": "Car Delivered",
+        },
+    ],
+    ServiceType.SERVICE_CENTER: [
+        # Customer-driven workflow (no driver assignment)
+        # Quotation steps inserted here if price_mode = "contact_call_centre"
+        {
+            "order": 1,
+            "name": "customer_drive_to_center",
+            "display_name": "Customer Driving",
+        },
+        {"order": 2, "name": "check_car", "display_name": "Check Car"},
+        {"order": 3, "name": "inspect_car", "display_name": "Inspect Car"},
+        # Additional quotation step may be inserted here if additional work found
+        {"order": 4, "name": "fix_car", "display_name": "Fix Car"},
+        {
+            "order": 5,
+            "name": "payment_collection",
+            "display_name": "Payment Collection",
+        },
+        {
+            "order": 6,
+            "name": "car_ready_for_pickup",
+            "display_name": "Car Ready for Pickup",
+        },
+    ],
 }
+
+
+# Quotation step definitions that can be inserted dynamically
+QUOTATION_STEPS = [
+    {"name": "pending_quotation", "display_name": "Pending Quotation"},
+    {
+        "name": "quotation_sent",
+        "display_name": "Quotation Sent",
+        "requires_approval": True,
+    },
+    {"name": "quotation_approved", "display_name": "Quotation Approved"},
+]
+
+
+def get_steps_for_service(
+    service_type: ServiceType, price_mode: str = "show_price"
+) -> list[dict]:
+    """
+    Get the complete step list for a service, dynamically inserting quotation steps.
+
+    Args:
+        service_type: The service type (routing_option based)
+        price_mode: "show_price" (fixed) or "contact_call_centre" (quotation required)
+
+    Returns:
+        List of step definitions with correct ordering
+    """
+    base_steps = SERVICE_TYPE_STEPS.get(service_type, [])
+
+    # Towing always requires quotation, steps already included
+    if service_type == ServiceType.TOWING:
+        return base_steps
+
+    # For other service types, insert quotation steps if needed
+    if price_mode in ("contact_call_centre", "contact call center"):
+        # Insert quotation steps at the beginning (before driver/customer actions)
+        quotation_steps_with_order = []
+        for idx, step in enumerate(QUOTATION_STEPS, start=1):
+            quotation_steps_with_order.append({**step, "order": idx})
+
+        # Renumber base steps to come after quotation steps
+        offset = len(QUOTATION_STEPS)
+        renumbered_base_steps = []
+        for step in base_steps:
+            renumbered_base_steps.append({**step, "order": int(step["order"]) + offset})
+
+        return quotation_steps_with_order + renumbered_base_steps
+
+    # Fixed price - return base steps as-is
+    return base_steps
 
 
 class DriverStep(Base):

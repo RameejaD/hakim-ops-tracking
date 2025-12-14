@@ -33,13 +33,23 @@ class InitializeStepsRequest(BaseModel):
     """Request to initialize steps for a booking."""
 
     booking_id: UUID = Field(..., description="Booking ID")
-    service_type: str = Field(
-        ..., description="Service type: general_repair, quick_service, emergency, tow"
+    service_type: Optional[str] = Field(
+        None, description="Legacy service type (deprecated, use routing_option instead)"
     )
-    driver_id: UUID = Field(..., description="Assigned driver/technician personnel ID")
+    routing_option: Optional[str] = Field(
+        None,
+        description="Routing/fulfillment type: hakim_van, hakim_valet, service_centre, towing",
+    )
+    price_mode: str = Field(
+        "show_price", description="Price mode: show_price or contact_call_centre"
+    )
+    driver_id: Optional[UUID] = Field(
+        None,
+        description="Assigned driver/technician personnel ID (optional for service_centre)",
+    )
     start_immediately: bool = Field(
         False,
-        description="If True, sets drive_to_location to IN_PROGRESS (quick service). If False, all steps are PENDING (scheduled).",
+        description="If True, sets first action step to IN_PROGRESS (express). If False, all steps are PENDING (scheduled).",
     )
 
 
@@ -215,7 +225,7 @@ async def handle_first_step_start(
     response_model=List[StepResponse],
     status_code=status.HTTP_201_CREATED,
     summary="Initialize workflow steps for a booking",
-    description="Create all workflow steps for a booking. Use start_immediately=true for quick service (drive IN_PROGRESS), or start_immediately=false for scheduled bookings (all PENDING). Idempotent - returns existing steps if already created.",
+    description="Create all workflow steps for a booking based on routing_option and price_mode. Use start_immediately=true for express bookings, false for scheduled. Idempotent - returns existing steps if already created.",
 )
 async def initialize_steps(
     request: InitializeStepsRequest,
@@ -226,36 +236,75 @@ async def initialize_steps(
     Initialize all workflow steps for a booking.
 
     Parameters:
-    - start_immediately=true: Quick service - drive_to_location IN_PROGRESS, others PENDING
+    - routing_option: Determines workflow (hakim_van, hakim_valet, service_centre, towing)
+    - price_mode: Determines if quotation steps are inserted (show_price vs contact_call_centre)
+    - start_immediately=true: Express - first action step IN_PROGRESS, others PENDING
     - start_immediately=false: Scheduled - all steps PENDING
 
     Idempotent: Safe to call multiple times, returns existing steps if already created.
     """
-    try:
-        service_type = ServiceType(request.service_type)
-    except ValueError:
+    # Map routing_option to ServiceType
+    service_type_mapping = {
+        "hakim_van": ServiceType.HAKIM_VAN,
+        "hakim_valet": ServiceType.HAKIM_VALET,
+        "service_centre": ServiceType.SERVICE_CENTER,
+        "service_center": ServiceType.SERVICE_CENTER,
+        "towing": ServiceType.TOWING,
+        # Legacy support
+        "general_repair": ServiceType.GENERAL_REPAIR,
+        "quick_service": ServiceType.QUICK_SERVICE,
+        "emergency": ServiceType.EMERGENCY,
+        "tow": ServiceType.TOW,
+    }
+
+    # Determine which field to use (routing_option takes priority)
+    service_type_key = request.routing_option or request.service_type
+
+    if not service_type_key:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid service type. Must be one of: {[t.value for t in list(ServiceType)]}",
+            detail="Either routing_option or service_type must be provided",
         )
+
+    service_type = service_type_mapping.get(service_type_key)
+
+    if not service_type:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid routing_option/service_type: {service_type_key}. Must be one of: {list(service_type_mapping.keys())}",
+        )
+
+    # For service_centre, driver_id is optional
+    if service_type == ServiceType.SERVICE_CENTER and not request.driver_id:
+        # Use a system UUID for service center (no driver)
+        driver_id = UUID("00000000-0000-0000-0000-000000000000")
+    else:
+        driver_id = request.driver_id
+        if not driver_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="driver_id is required for this service type",
+            )
 
     service = get_step_service(db)
 
     try:
         # Choose initialization method based on start_immediately flag
         if request.start_immediately:
-            # Quick service: drive_to_location IN_PROGRESS, others PENDING
+            # Express: first action step IN_PROGRESS, others PENDING
             steps = await service.initialize_drive_step(
                 booking_id=request.booking_id,
                 service_type=service_type,
-                driver_id=request.driver_id,
+                driver_id=driver_id,
+                price_mode=request.price_mode,
             )
         else:
             # Scheduled: all steps PENDING
             steps = await service.initialize_steps_pending(
                 booking_id=request.booking_id,
                 service_type=service_type,
-                driver_id=request.driver_id,
+                driver_id=driver_id,
+                price_mode=request.price_mode,
             )
 
         return [

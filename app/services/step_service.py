@@ -14,7 +14,7 @@ from app.models.driver_steps import (
     DriverStep,
     ServiceType,
     StepStatus,
-    SERVICE_TYPE_STEPS,
+    get_steps_for_service,
 )
 from app.events import (
     EventType,
@@ -45,19 +45,22 @@ class StepService:
         booking_id: UUID,
         service_type: ServiceType,
         driver_id: UUID,
+        price_mode: str = "show_price",
     ) -> list[DriverStep]:
         """
         Initialize all steps for a booking based on service type.
 
         Args:
             booking_id: The booking ID
-            service_type: Type of service (general_repair, quick_service, etc.)
+            service_type: Type of service (routing_option based)
             driver_id: Assigned driver/technician ID
+            price_mode: "show_price" or "contact_call_centre" (affects quotation steps)
 
         Returns:
             List of created DriverStep records
         """
-        steps_config = SERVICE_TYPE_STEPS.get(service_type, [])
+        # Get steps with dynamic quotation insertion based on price_mode
+        steps_config = get_steps_for_service(service_type, price_mode)
 
         if not steps_config:
             raise ValueError(f"Unknown service type: {service_type}")
@@ -106,11 +109,12 @@ class StepService:
         booking_id: UUID,
         service_type: ServiceType,
         driver_id: UUID,
+        price_mode: str = "show_price",
     ) -> list[DriverStep]:
         """
         Initialize ALL workflow steps when driver STARTS the dispatch.
 
-        The drive_to_location step is set to IN_PROGRESS (auto-started),
+        The first step (driver_on_the_way or drive_to_location) is set to IN_PROGRESS (auto-started),
         while all other steps are set to PENDING.
 
         This ensures:
@@ -120,8 +124,9 @@ class StepService:
 
         Args:
             booking_id: The booking ID
-            service_type: Type of service
+            service_type: Type of service (routing_option based)
             driver_id: Assigned driver ID
+            price_mode: "show_price" or "contact_call_centre"
 
         Returns:
             List of all created DriverStep records
@@ -138,22 +143,35 @@ class StepService:
             )
             return list(existing_steps)
 
-        # Get all steps config for this service type
-        steps_config = SERVICE_TYPE_STEPS.get(service_type, [])
+        # Get all steps config for this service type with dynamic quotation steps
+        steps_config = get_steps_for_service(service_type, price_mode)
 
         if not steps_config:
             raise ValueError(f"Unknown service type: {service_type}")
 
         # Create ALL steps
         created_steps = []
-        drive_step = None
+        first_action_step: DriverStep | None = None
+
+        # Determine which step should start as IN_PROGRESS
+        # For quotation-based services, skip quotation steps (they are handled separately)
+        # For others, the first driver/customer action step starts
+        first_action_step_names = [
+            "drive_to_location",
+            "driver_on_the_way",
+            "customer_on_the_way",
+        ]
 
         for step_config in steps_config:
-            # Set drive_to_location to IN_PROGRESS, others to PENDING
-            is_drive_step = step_config["name"] == "drive_to_location"
+            # Set first action step to IN_PROGRESS, others to PENDING
+            # Skip quotation steps (they remain PENDING until admin acts)
+            is_first_action_step = (
+                step_config["name"] in first_action_step_names
+                and first_action_step is None
+            )
             step_status = (
                 StepStatus.IN_PROGRESS.value
-                if is_drive_step
+                if is_first_action_step
                 else StepStatus.PENDING.value
             )
 
@@ -172,8 +190,8 @@ class StepService:
             self.db.add(step)
             created_steps.append(step)
 
-            if is_drive_step:
-                drive_step = step
+            if is_first_action_step:
+                first_action_step = step
 
         await self.db.commit()
 
@@ -183,22 +201,22 @@ class StepService:
 
         logger.info(
             f"Initialized all {len(created_steps)} steps for booking {booking_id}, "
-            f"drive_to_location set to IN_PROGRESS"
+            f"first action step set to IN_PROGRESS: {first_action_step.step_name if first_action_step else 'None'}"
         )
 
-        # Publish step updated event for the drive step
-        if drive_step:
+        # Publish step updated event for the first action step
+        if first_action_step:
             await publish_event(
                 event_type=EventType.DRIVER_STEP_UPDATED,
                 booking_id=booking_id,
                 actor_id=driver_id,
                 actor_role=ActorRole.DRIVER,
                 data={
-                    "step_id": str(drive_step.step_id),
-                    "step_name": drive_step.step_name,
-                    "step_display_name": drive_step.step_display_name,
-                    "status": drive_step.status,
-                    "step_order": drive_step.step_order,
+                    "step_id": str(first_action_step.step_id),
+                    "step_name": first_action_step.step_name,
+                    "step_display_name": first_action_step.step_display_name,
+                    "status": first_action_step.status,
+                    "step_order": first_action_step.step_order,
                 },
                 target_rooms=await determine_target_rooms(
                     booking_id=booking_id,
@@ -214,17 +232,19 @@ class StepService:
         booking_id: UUID,
         service_type: ServiceType,
         driver_id: UUID,
+        price_mode: str = "show_price",
     ) -> list[DriverStep]:
         """
         Initialize ALL workflow steps as PENDING for scheduled bookings.
 
         This allows driver to see the full workflow before starting.
-        Driver will click on drive_to_location to start the dispatch.
+        Driver will click on first action step to start the dispatch.
 
         Args:
             booking_id: The booking ID
-            service_type: Type of service
+            service_type: Type of service (routing_option based)
             driver_id: Assigned driver ID
+            price_mode: "show_price" or "contact_call_centre"
 
         Returns:
             List of all created DriverStep records (all PENDING)
@@ -241,8 +261,8 @@ class StepService:
             )
             return list(existing_steps)
 
-        # Get all steps config for this service type
-        steps_config = SERVICE_TYPE_STEPS.get(service_type, [])
+        # Get all steps config for this service type with dynamic quotation steps
+        steps_config = get_steps_for_service(service_type, price_mode)
 
         if not steps_config:
             raise ValueError(f"Unknown service type: {service_type}")
@@ -386,7 +406,10 @@ class StepService:
         metadata: Optional[dict] = None,
     ) -> DriverStep:
         """
-        Complete a step (transition from in_progress to completed).
+        Complete a step (transition from pending/in_progress to completed).
+
+        Starting a step is optional. If the step was still pending, it will be
+        marked as started before being completed.
 
         Args:
             booking_id: The booking ID
@@ -401,7 +424,10 @@ class StepService:
         step = await self._get_step(booking_id, step_id)
 
         # Validate transition
-        if step.status != StepStatus.IN_PROGRESS.value:
+        if step.status not in (
+            StepStatus.IN_PROGRESS.value,
+            StepStatus.PENDING.value,
+        ):
             raise ValueError(f"Cannot complete step in status: {step.status}")
 
         # Check if step requires approval and has pending approval
@@ -424,6 +450,9 @@ class StepService:
 
         # Update step
         previous_status = step.status
+        # If the step was never started, set started_at now to keep timeline consistent
+        if step.status == StepStatus.PENDING.value and not step.started_at:
+            step.started_at = datetime.now(timezone.utc)
         step.status = StepStatus.COMPLETED.value
         step.completed_at = datetime.now(timezone.utc)
         if metadata:
@@ -445,6 +474,24 @@ class StepService:
         )
 
         logger.info(f"Completed step {step.step_name} for booking {booking_id}")
+
+        # Automatically start the next step when available and still pending
+        if next_step and next_step.status == StepStatus.PENDING.value:
+            try:
+                await self.start_step(
+                    booking_id=booking_id,
+                    step_id=next_step.step_id,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                )
+            except ValueError as exc:  # pragma: no cover - defensive
+                logger.warning(
+                    "Failed to auto-start next step %s for booking %s: %s",
+                    next_step.step_name,
+                    booking_id,
+                    exc,
+                )
+
         return step
 
     async def skip_step(
