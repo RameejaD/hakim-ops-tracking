@@ -6,7 +6,7 @@ import aioboto3
 import logging
 from typing import Optional
 from uuid import uuid4
-from datetime import datetime
+from datetime import datetime, timezone
 import mimetypes
 
 from app.core.config import get_settings
@@ -45,7 +45,7 @@ class S3Service:
         # Generate unique filename
         file_extension = filename.split(".")[-1] if "." in filename else "jpg"
         unique_filename = f"{uuid4().hex}.{file_extension}"
-        timestamp = datetime.utcnow().strftime("%Y/%m/%d")
+        timestamp = datetime.now(timezone.utc).strftime("%Y/%m/%d")
         s3_key = f"{folder}/{timestamp}/{unique_filename}"
 
         # Detect content type if not provided
@@ -67,7 +67,7 @@ class S3Service:
                     ContentType=content_type,
                     Metadata={
                         "original_filename": filename,
-                        "uploaded_at": datetime.utcnow().isoformat(),
+                        "uploaded_at": datetime.now(timezone.utc).isoformat(),
                     },
                 )
 

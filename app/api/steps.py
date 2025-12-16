@@ -43,6 +43,10 @@ class InitializeStepsRequest(BaseModel):
     price_mode: str = Field(
         "show_price", description="Price mode: show_price or contact_call_centre"
     )
+    payment_method: Optional[str] = Field(
+        None,
+        description="Payment method: cod (cash on delivery), online, etc. If cod, payment_collection step is included.",
+    )
     driver_id: Optional[UUID] = Field(
         None,
         description="Assigned driver/technician personnel ID (optional for service_centre)",
@@ -297,6 +301,7 @@ async def initialize_steps(
                 service_type=service_type,
                 driver_id=driver_id,
                 price_mode=request.price_mode,
+                payment_method=request.payment_method,
             )
         else:
             # Scheduled: all steps PENDING
@@ -305,6 +310,7 @@ async def initialize_steps(
                 service_type=service_type,
                 driver_id=driver_id,
                 price_mode=request.price_mode,
+                payment_method=request.payment_method,
             )
 
         return [

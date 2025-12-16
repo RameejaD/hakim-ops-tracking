@@ -14,8 +14,12 @@ from app.core.database import Base
 
 class LocationUpdate(Base):
     """
-    Real-time location tracking for drivers during active bookings.
+    Real-time location tracking for drivers (both active and idle).
     Stores GPS coordinates with timestamps for live tracking and ETA calculation.
+
+    - booking_id is NULL when driver is idle (between bookings)
+    - booking_id is populated when driver is on active booking
+    - Admin can see all driver locations for assignment decisions
     """
 
     __tablename__ = "location_updates"
@@ -26,11 +30,11 @@ class LocationUpdate(Base):
         default=uuid.uuid4,
         index=True,
     )
-    booking_id: Mapped[uuid.UUID] = mapped_column(
+    booking_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        nullable=False,
+        nullable=True,
         index=True,
-        comment="Reference to active booking",
+        comment="Reference to active booking (null if driver is idle)",
     )
     driver_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

@@ -12,7 +12,7 @@ from typing import Optional
 class LocationUpdateCreate(BaseModel):
     """Request to create a location update."""
 
-    booking_id: UUID
+    booking_id: Optional[UUID] = None  # Optional - server will lookup if not provided
     driver_id: UUID
     latitude: Decimal = Field(..., ge=-90, le=90, description="Latitude (-90 to 90)")
     longitude: Decimal = Field(
@@ -32,7 +32,7 @@ class LocationUpdateResponse(BaseModel):
     """Location update response with ETA calculation."""
 
     update_id: UUID
-    booking_id: UUID
+    booking_id: Optional[UUID] = None  # Null if driver is idle
     driver_id: UUID
     latitude: Decimal
     longitude: Decimal
@@ -52,7 +52,7 @@ class LocationUpdateResponse(BaseModel):
 class DriverLocationResponse(BaseModel):
     """Latest driver location for a booking."""
 
-    booking_id: UUID
+    booking_id: Optional[UUID] = None  # Null if driver is idle
     driver_id: UUID
     current_location: dict  # {"latitude": float, "longitude": float}
     destination: dict  # {"latitude": float, "longitude": float}

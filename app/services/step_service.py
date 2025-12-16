@@ -46,6 +46,7 @@ class StepService:
         service_type: ServiceType,
         driver_id: UUID,
         price_mode: str = "show_price",
+        payment_method: Optional[str] = None,
     ) -> list[DriverStep]:
         """
         Initialize all steps for a booking based on service type.
@@ -55,12 +56,13 @@ class StepService:
             service_type: Type of service (routing_option based)
             driver_id: Assigned driver/technician ID
             price_mode: "show_price" or "contact_call_centre" (affects quotation steps)
+            payment_method: Payment method (cod, online, etc). If not cod, payment_collection is excluded
 
         Returns:
             List of created DriverStep records
         """
-        # Get steps with dynamic quotation insertion based on price_mode
-        steps_config = get_steps_for_service(service_type, price_mode)
+        # Get steps with dynamic quotation insertion based on price_mode and payment filtering
+        steps_config = get_steps_for_service(service_type, price_mode, payment_method)
 
         if not steps_config:
             raise ValueError(f"Unknown service type: {service_type}")
@@ -110,6 +112,7 @@ class StepService:
         service_type: ServiceType,
         driver_id: UUID,
         price_mode: str = "show_price",
+        payment_method: Optional[str] = None,
     ) -> list[DriverStep]:
         """
         Initialize ALL workflow steps when driver STARTS the dispatch.
@@ -127,6 +130,7 @@ class StepService:
             service_type: Type of service (routing_option based)
             driver_id: Assigned driver ID
             price_mode: "show_price" or "contact_call_centre"
+            payment_method: Payment method (cod, online, etc). If not cod, payment_collection is excluded
 
         Returns:
             List of all created DriverStep records
@@ -143,8 +147,8 @@ class StepService:
             )
             return list(existing_steps)
 
-        # Get all steps config for this service type with dynamic quotation steps
-        steps_config = get_steps_for_service(service_type, price_mode)
+        # Get all steps config for this service type with dynamic quotation steps and payment filtering
+        steps_config = get_steps_for_service(service_type, price_mode, payment_method)
 
         if not steps_config:
             raise ValueError(f"Unknown service type: {service_type}")
@@ -233,6 +237,7 @@ class StepService:
         service_type: ServiceType,
         driver_id: UUID,
         price_mode: str = "show_price",
+        payment_method: Optional[str] = None,
     ) -> list[DriverStep]:
         """
         Initialize ALL workflow steps as PENDING for scheduled bookings.
@@ -245,6 +250,7 @@ class StepService:
             service_type: Type of service (routing_option based)
             driver_id: Assigned driver ID
             price_mode: "show_price" or "contact_call_centre"
+            payment_method: Payment method (cod, online, etc). If not cod, payment_collection is excluded
 
         Returns:
             List of all created DriverStep records (all PENDING)
@@ -261,8 +267,8 @@ class StepService:
             )
             return list(existing_steps)
 
-        # Get all steps config for this service type with dynamic quotation steps
-        steps_config = get_steps_for_service(service_type, price_mode)
+        # Get all steps config for this service type with dynamic quotation steps and payment filtering
+        steps_config = get_steps_for_service(service_type, price_mode, payment_method)
 
         if not steps_config:
             raise ValueError(f"Unknown service type: {service_type}")
@@ -395,6 +401,11 @@ class StepService:
             )
 
         logger.info(f"Started step {step.step_name} for booking {booking_id}")
+
+        # Send SMS notification for driver en route
+        if step.step_name == "drive_to_location":
+            await self._send_driver_en_route_sms(booking_id)
+
         return step
 
     async def complete_step(
@@ -474,6 +485,10 @@ class StepService:
         )
 
         logger.info(f"Completed step {step.step_name} for booking {booking_id}")
+
+        # Send SMS notification for driver arrival
+        if step.step_name == "drive_to_location":
+            await self._send_driver_arrived_sms(booking_id)
 
         # Automatically start the next step when available and still pending
         if next_step and next_step.status == StepStatus.PENDING.value:
@@ -643,6 +658,110 @@ class StepService:
             )
         )
         return result.scalars().first()
+
+    async def _send_driver_arrived_sms(self, booking_id: UUID) -> None:
+        """Send SMS notification when driver arrives at customer location."""
+        try:
+            from app.services.sms_gateway import get_sms_gateway, MessageType
+            import httpx
+            from app.core.config import settings
+
+            # Get booking details from booking-engagement service
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                booking_response = await client.get(
+                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+                )
+                if booking_response.status_code != 200:
+                    logger.warning(f"Failed to fetch booking {booking_id} for SMS")
+                    return
+
+                booking_data = booking_response.json()
+                if "data" in booking_data:
+                    booking_data = booking_data["data"]
+
+                user_id = booking_data.get("user_id")
+                reference_id = booking_data.get("reference_id", "N/A")
+
+                # Get customer phone from customers-partners service
+                customer_response = await client.get(
+                    f"{settings.CUSTOMER_MANAGMENT_BASE_URL}/users/{user_id}"
+                )
+                if customer_response.status_code != 200:
+                    logger.warning(f"Failed to fetch customer {user_id} for SMS")
+                    return
+
+                customer_data = customer_response.json()
+                if "data" in customer_data:
+                    customer_data = customer_data["data"]
+
+                customer_phone = customer_data.get("phone")
+                if not customer_phone:
+                    logger.warning(f"No phone found for customer {user_id}")
+                    return
+
+                # Send SMS
+                gateway = get_sms_gateway()
+                await gateway.send_message(
+                    phone=customer_phone,
+                    message=f"Your technician has arrived. Please be ready. Ref: {reference_id}",
+                    message_type=MessageType.WHATSAPP,
+                )
+                logger.info(f"Sent driver arrived SMS for booking {booking_id}")
+
+        except Exception as e:
+            logger.error(f"Failed to send driver arrived SMS: {e}", exc_info=True)
+
+    async def _send_driver_en_route_sms(self, booking_id: UUID) -> None:
+        """Send SMS notification when driver starts driving to customer."""
+        try:
+            from app.services.sms_gateway import get_sms_gateway, MessageType
+            import httpx
+            from app.core.config import settings
+
+            # Get booking details
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                booking_response = await client.get(
+                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+                )
+                if booking_response.status_code != 200:
+                    logger.warning(f"Failed to fetch booking {booking_id} for SMS")
+                    return
+
+                booking_data = booking_response.json()
+                if "data" in booking_data:
+                    booking_data = booking_data["data"]
+
+                user_id = booking_data.get("user_id")
+                reference_id = booking_data.get("reference_id", "N/A")
+
+                # Get customer phone
+                customer_response = await client.get(
+                    f"{settings.CUSTOMER_MANAGMENT_BASE_URL}/users/{user_id}"
+                )
+                if customer_response.status_code != 200:
+                    logger.warning(f"Failed to fetch customer {user_id} for SMS")
+                    return
+
+                customer_data = customer_response.json()
+                if "data" in customer_data:
+                    customer_data = customer_data["data"]
+
+                customer_phone = customer_data.get("phone")
+                if not customer_phone:
+                    logger.warning(f"No phone found for customer {user_id}")
+                    return
+
+                # Send SMS
+                gateway = get_sms_gateway()
+                await gateway.send_message(
+                    phone=customer_phone,
+                    message=f"Your technician is on the way. Track arrival in real-time. Ref: {reference_id}",
+                    message_type=MessageType.WHATSAPP,
+                )
+                logger.info(f"Sent driver en route SMS for booking {booking_id}")
+
+        except Exception as e:
+            logger.error(f"Failed to send driver en route SMS: {e}", exc_info=True)
 
     async def _publish_step_event(
         self,

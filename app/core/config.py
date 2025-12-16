@@ -13,6 +13,7 @@ class Settings(BaseSettings):
 
     # Service URLs (can be overridden by docker-compose)
     BOOKING_ENGAGEMENT_BASE_URL: str = ""
+    CUSTOMER_MANAGMENT_BASE_URL: str = ""
 
     HOST: str = "localhost"
     PORT: int = 6379
@@ -69,6 +70,14 @@ elif settings.ENVIRONMENT == "local":
 else:
     # Use Docker container name for internal network communication
     BOOKING_ENGAGEMENT_BASE_URL = "http://hakim-booking-engagement:8001/bookings/v1"
+
+if settings.CUSTOMER_MANAGMENT_BASE_URL:
+    CUSTOMER_MANAGMENT_BASE_URL = settings.CUSTOMER_MANAGMENT_BASE_URL
+elif settings.ENVIRONMENT == "local":
+    CUSTOMER_MANAGMENT_BASE_URL = "http://127.0.0.1:8000/customers/v1"
+else:
+    # Use Docker container name for internal network communication
+    CUSTOMER_MANAGMENT_BASE_URL = "http://hakim-customers-partners:8000/customers/v1"
 
 
 def get_settings() -> Settings:
