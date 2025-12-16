@@ -16,6 +16,7 @@ from app.core.database import get_db
 from app.core.auth import get_current_user, get_current_user_with_auth
 from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
 from app.services.step_service import get_step_service
+from app.services.fee_service import get_fee_service
 from app.models.driver_steps import ServiceType
 from app.events import ActorRole
 
@@ -108,6 +109,61 @@ class StepSummaryResponse(BaseModel):
     current_step_order: Optional[int]
     progress_percentage: float
     steps: List[dict]
+
+
+class AddonFeeItem(BaseModel):
+    """Addon item (nested under services)."""
+
+    name: str = Field(..., description="Name of the addon")
+    description: str = Field(..., description="Description of the addon")
+    price: float = Field(..., description="Price for this addon")
+    type: str = Field(default="addon", description="Type: 'addon'")
+
+
+class ServiceFeeItem(BaseModel):
+    """Service item with optional addons."""
+
+    name: str = Field(..., description="Name of the service")
+    description: str = Field(..., description="Description of the service")
+    price: float = Field(..., description="Price for this service")
+    type: str = Field(default="service", description="Type: 'service'")
+    addons: List[AddonFeeItem] = Field(
+        default_factory=list,
+        description="List of addons for this service (empty array if no addons)",
+    )
+
+
+class PartFeeItem(BaseModel):
+    """Part item (no addons)."""
+
+    name: str = Field(..., description="Name of the part")
+    description: str = Field(..., description="Description of the part")
+    price: float = Field(..., description="Price for this part")
+    type: str = Field(default="part", description="Type: 'part'")
+
+
+# Union type for fee breakdown items
+FeeBreakdownItem = ServiceFeeItem | PartFeeItem
+
+
+class FeeDetailsResponse(BaseModel):
+    """Response schema for fee details."""
+
+    booking_id: str = Field(..., description="Booking ID")
+    quotation_id: Optional[str] = Field(
+        None, description="Quotation ID if quote-based pricing"
+    )
+    price_mode: str = Field(
+        ..., description="Price mode: 'show_price' or 'contact_call_centre'"
+    )
+    fee_breakdown: List[ServiceFeeItem | PartFeeItem] = Field(
+        ..., description="List of fee items (services and parts) with breakdown"
+    )
+    subtotal: float = Field(..., description="Subtotal before VAT")
+    vat_percentage: float = Field(..., description="VAT percentage")
+    vat_amount: float = Field(..., description="VAT amount")
+    total: float = Field(..., description="Total amount including VAT")
+    currency: str = Field(default="IQD", description="Currency code")
 
 
 # =============================================================================
@@ -590,3 +646,93 @@ async def update_step_metadata(
 
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.get(
+    "/bookings/{booking_id}/fee-details",
+    response_model=FeeDetailsResponse,
+    summary="Get fee details for payment collection",
+    description="Get unified fee details for driver payment collection. Handles both show_price (fixed) and contact_call_centre (quote-based) scenarios. Only works for cash/COD payments.",
+)
+async def get_fee_details(
+    booking_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+):
+    """
+    Get fee details for a booking.
+
+    This endpoint provides a unified fee breakdown for driver payment collection.
+    It handles two scenarios:
+    1. show_price: Returns fixed price breakdown from booking
+    2. contact_call_centre: Returns quote details from quotation
+
+    The endpoint:
+    - Fetches booking details
+    - Checks if quotation_id exists
+    - If yes, fetches quotation details and builds breakdown
+    - If no, uses booking's fixed price fields
+    - Returns unified format with fee breakdown, subtotal, VAT, and total
+
+    Only works for cash/COD payment methods.
+    """
+    current_user, authorization = user_auth
+    fee_service = get_fee_service(db=db)
+
+    try:
+        fee_details = await fee_service.get_fee_details(
+            booking_id=booking_id, authorization=authorization
+        )
+
+        # Convert fee breakdown items based on type
+        def convert_item(item):
+            """Convert item dict to appropriate FeeBreakdownItem type."""
+            item_type = item.get("type", "service")
+
+            if item_type == "part":
+                return PartFeeItem(**item)
+            elif item_type == "service":
+                # Convert addons if present
+                addons_data = item.get("addons", [])
+                addons = (
+                    [AddonFeeItem(**addon) for addon in addons_data]
+                    if addons_data
+                    else []
+                )
+                service_data = {**item, "addons": addons}
+                return ServiceFeeItem(**service_data)
+            else:
+                # Fallback to service for unknown types
+                addons_data = item.get("addons", [])
+                addons = (
+                    [AddonFeeItem(**addon) for addon in addons_data]
+                    if addons_data
+                    else []
+                )
+                service_data = {**item, "addons": addons, "type": "service"}
+                return ServiceFeeItem(**service_data)
+
+        return FeeDetailsResponse(
+            booking_id=fee_details["booking_id"],
+            quotation_id=fee_details.get("quotation_id"),
+            price_mode=fee_details["price_mode"],
+            fee_breakdown=[convert_item(item) for item in fee_details["fee_breakdown"]],
+            subtotal=fee_details["subtotal"],
+            vat_percentage=fee_details["vat_percentage"],
+            vat_amount=fee_details["vat_amount"],
+            total=fee_details["total"],
+            currency=fee_details.get("currency", "IQD"),
+        )
+
+    except ValueError as e:
+        logger.error(f"Error fetching fee details for booking {booking_id}: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.error(
+            f"Unexpected error fetching fee details for booking {booking_id}: {e}",
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to fetch fee details. Please try again.",
+        )
