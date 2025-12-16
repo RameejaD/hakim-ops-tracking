@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 import uuid
 from enum import Enum
+from typing import Optional
 
 from app.core.database import Base
 
@@ -234,19 +235,31 @@ QUOTATION_STEPS = [
 
 
 def get_steps_for_service(
-    service_type: ServiceType, price_mode: str = "show_price"
+    service_type: ServiceType,
+    price_mode: str = "show_price",
+    payment_method: Optional[str] = None,
 ) -> list[dict]:
     """
-    Get the complete step list for a service, dynamically inserting quotation steps.
+    Get the complete step list for a service, dynamically inserting quotation steps
+    and filtering payment collection based on payment method.
 
     Args:
         service_type: The service type (routing_option based)
         price_mode: "show_price" (fixed) or "contact_call_centre" (quotation required)
+        payment_method: Payment method (cod, online, etc). If not cod, payment_collection is excluded
 
     Returns:
         List of step definitions with correct ordering
     """
-    base_steps = SERVICE_TYPE_STEPS.get(service_type, [])
+    base_steps = SERVICE_TYPE_STEPS.get(service_type, []).copy()
+
+    # Filter out payment_collection step if payment is not COD
+    # COD = Cash on Delivery (payment collected by technician)
+    # Other methods (FastPay, FIB, Zain Cash, Card) = Already paid online
+    if payment_method and payment_method.lower() != "cod":
+        base_steps = [
+            step for step in base_steps if step["name"] != "payment_collection"
+        ]
 
     # Towing always requires quotation, steps already included
     if service_type == ServiceType.TOWING:

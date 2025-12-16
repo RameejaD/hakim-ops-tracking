@@ -6,9 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 from decimal import Decimal
 from uuid import UUID
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Any
 import math
 import logging
+from pydantic import ValidationError
 
 from app.models.location_tracking import LocationUpdate
 from app.schemas.location import (
@@ -82,6 +84,44 @@ class LocationService:
 
         return eta_minutes
 
+    async def get_driver_active_booking(self, driver_id: UUID) -> UUID | None:
+        """
+        Get driver's current active booking, if any.
+
+        Queries the dispatches table to find if driver has an active booking.
+
+        Args:
+            driver_id: Driver's personnel UUID
+
+        Returns:
+            Booking UUID if driver is on active booking, None if idle
+        """
+        try:
+            query = text("""
+                SELECT booking_id
+                FROM dispatches
+                WHERE personnel_id = :driver_id
+                AND status IN ('assigned', 'in_progress', 'accepted')
+                ORDER BY updated_at DESC
+                LIMIT 1
+            """)
+
+            result = await self.db.execute(query, {"driver_id": str(driver_id)})
+            row = result.fetchone()
+
+            if row:
+                logger.info(
+                    f"Found active booking {row.booking_id} for driver {driver_id}"
+                )
+                return UUID(row.booking_id)
+
+            logger.info(f"Driver {driver_id} is idle (no active booking)")
+            return None
+
+        except Exception as e:
+            logger.error(f"Error fetching driver active booking: {e}")
+            return None
+
     async def get_booking_destination(
         self, booking_id: UUID
     ) -> tuple[float, float] | None:
@@ -125,39 +165,53 @@ class LocationService:
         """
         Create a new location update with ETA calculation.
 
+        If booking_id is not provided, will lookup driver's active booking.
+        Allows drivers to send location updates even when idle.
+
         Args:
             location_data: Location update data
 
         Returns:
-            Location update with calculated ETA
+            Location update with calculated ETA (only if on active booking)
         """
-        # Get destination coordinates
-        destination = await self.get_booking_destination(location_data.booking_id)
+        # Lookup active booking if not provided
+        booking_id = location_data.booking_id
+        if not booking_id:
+            booking_id = await self.get_driver_active_booking(location_data.driver_id)
+            logger.info(
+                f"Driver {location_data.driver_id} active booking lookup: "
+                f"{'found ' + str(booking_id) if booking_id else 'idle (no active booking)'}"
+            )
 
+        # Get destination coordinates only if on active booking
+        destination = None
         distance_km = None
         eta_minutes = None
 
-        if destination:
-            # Calculate distance to destination
-            distance_km = self.calculate_distance(
-                float(location_data.latitude),
-                float(location_data.longitude),
-                destination[0],
-                destination[1],
-            )
+        if booking_id:
+            destination = await self.get_booking_destination(booking_id)
 
-            # Calculate ETA if speed is available
-            if location_data.speed and float(location_data.speed) > 0:
-                eta_minutes = self.calculate_eta(
-                    distance_km, float(location_data.speed)
+            if destination:
+                # Calculate distance to destination
+                distance_km = self.calculate_distance(
+                    float(location_data.latitude),
+                    float(location_data.longitude),
+                    destination[0],
+                    destination[1],
                 )
-            else:
-                # Use average city speed (40 km/h)
-                eta_minutes = self.calculate_eta(distance_km, 40.0)
+
+                # Calculate ETA if speed is available
+                if location_data.speed and float(location_data.speed) > 0:
+                    eta_minutes = self.calculate_eta(
+                        distance_km, float(location_data.speed)
+                    )
+                else:
+                    # Use average city speed (40 km/h)
+                    eta_minutes = self.calculate_eta(distance_km, 40.0)
 
         # Create location update record
         location_update = LocationUpdate(
-            booking_id=location_data.booking_id,
+            booking_id=booking_id,  # Null if driver is idle
             driver_id=location_data.driver_id,
             latitude=location_data.latitude,
             longitude=location_data.longitude,
@@ -167,7 +221,7 @@ class LocationService:
             distance_to_destination=Decimal(str(distance_km)) if distance_km else None,
             eta_minutes=eta_minutes,
             is_moving=location_data.is_moving,
-            timestamp=datetime.utcnow(),
+            timestamp=datetime.now(timezone.utc),
         )
 
         # Set the geometry point using raw SQL
@@ -224,16 +278,20 @@ class LocationService:
                 ),  # Use update_id as event_id for deduplication
                 "data": {
                     "update_id": str(location_update.update_id),
-                    "booking_id": str(location_update.booking_id),
+                    "booking_id": str(location_update.booking_id)
+                    if location_update.booking_id
+                    else None,
                     "driver_id": str(location_update.driver_id),
                     "current_location": {
                         "latitude": float(location_update.latitude),
                         "longitude": float(location_update.longitude),
                     },
                     "destination": {
-                        "latitude": destination[0] if destination else 0,
-                        "longitude": destination[1] if destination else 0,
-                    },
+                        "latitude": destination[0],
+                        "longitude": destination[1],
+                    }
+                    if destination
+                    else None,
                     "distance_km": float(location_update.distance_to_destination)
                     if location_update.distance_to_destination
                     else None,
@@ -250,23 +308,29 @@ class LocationService:
                     "is_moving": location_update.is_moving,
                     "timestamp": location_update.timestamp.isoformat(),
                 },
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
             }
 
-            # Broadcast to booking-specific rooms with deduplication
-            rooms = [
-                f"booking:{location_update.booking_id}:all",  # All parties
-                f"booking:{location_update.booking_id}:customer",  # Customer
-                f"booking:{location_update.booking_id}:driver",  # Driver/technician
-                "admin:dashboard:drivers",  # Admin dashboard for driver tracking
-            ]
+            # Always broadcast to admin dashboard
+            rooms = ["admin:dashboard:drivers"]
+
+            # If driver is on active booking, also broadcast to booking rooms
+            if location_update.booking_id:
+                rooms.extend(
+                    [
+                        f"booking:{location_update.booking_id}:all",  # All parties
+                        f"booking:{location_update.booking_id}:customer",  # Customer
+                        f"booking:{location_update.booking_id}:driver",  # Driver/technician
+                    ]
+                )
 
             sent_count = await ws_manager.send_event_to_rooms_with_deduplication(
                 rooms=rooms, event=event_payload
             )
 
             logger.debug(
-                f"Broadcast location update for booking {location_update.booking_id} "
+                f"Broadcast location update for driver {location_update.driver_id} "
+                f"(booking: {location_update.booking_id or 'idle'}) "
                 f"to {len(rooms)} rooms, reached {sent_count} connections"
             )
 
@@ -362,24 +426,29 @@ class LocationService:
         {
             "type": "location_update",
             "data": {
-                "booking_id": "uuid",
-                "driver_id": "uuid",
-                "latitude": 24.7136,
-                "longitude": 46.6753,
-                "accuracy": 10.5,
-                "speed": 45.5,
-                "heading": 180.0,
-                "is_moving": true
+                "latitude": 24.7136,         // Required
+                "longitude": 46.6753,        // Required
+                "booking_id": "uuid",        // Optional - server will lookup if not provided
+                "accuracy": 10.5,            // Optional
+                "speed": 45.5,               // Optional
+                "heading": 180.0,            // Optional
+                "is_moving": true            // Optional
             }
         }
 
+        Note: driver_id is extracted from WebSocket connection context (JWT token),
+        not from payload.
+
         Args:
-            conn_info: WebSocket connection information
+            conn_info: WebSocket connection information (contains user_id = driver_id)
             data: Location update data from WebSocket message
         """
         try:
-            # Validate required fields
-            required_fields = ["booking_id", "driver_id", "latitude", "longitude"]
+            # Extract driver_id from connection context (authenticated from JWT)
+            driver_id = conn_info.user_id
+
+            # Validate required fields (only coordinates are required)
+            required_fields = ["latitude", "longitude"]
             missing_fields = [f for f in required_fields if f not in data]
 
             if missing_fields:
@@ -390,50 +459,90 @@ class LocationService:
                     {
                         "type": "location_update_error",
                         "error": f"Missing required fields: {', '.join(missing_fields)}",
-                        "timestamp": datetime.utcnow().isoformat(),
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
                     },
                 )
                 return
 
             # Create schema object from WebSocket data
-            location_data = LocationUpdateCreate(
-                booking_id=UUID(data["booking_id"]),
-                driver_id=UUID(data["driver_id"]),
-                latitude=Decimal(str(data["latitude"])),
-                longitude=Decimal(str(data["longitude"])),
-                accuracy=Decimal(str(data.get("accuracy", 10.0))),
-                speed=Decimal(str(data.get("speed", 0.0)))
-                if data.get("speed") is not None
-                else None,
-                heading=Decimal(str(data.get("heading", 0.0)))
-                if data.get("heading") is not None
-                else None,
-                is_moving=data.get("is_moving", True),
-            )
+            try:
+                location_data = LocationUpdateCreate(
+                    booking_id=UUID(data["booking_id"])
+                    if data.get("booking_id")
+                    else None,
+                    driver_id=driver_id,  # Use driver_id from connection context
+                    latitude=Decimal(str(data["latitude"])),
+                    longitude=Decimal(str(data["longitude"])),
+                    accuracy=Decimal(str(data.get("accuracy", 10.0))),
+                    speed=Decimal(str(data.get("speed", 0.0)))
+                    if data.get("speed") is not None
+                    else None,
+                    heading=Decimal(str(data.get("heading", 0.0)))
+                    if data.get("heading") is not None
+                    else None,
+                    is_moving=data.get("is_moving", True),
+                )
+            except ValidationError as e:
+                # Send validation error back to driver
+                ws_manager = get_websocket_manager()
+                error_details = "; ".join(
+                    [f"{err['loc'][0]}: {err['msg']}" for err in e.errors()]
+                )
+                await ws_manager.send_to_connection(
+                    conn_info.connection_id,
+                    {
+                        "type": "location_update_error",
+                        "error": f"Validation error: {error_details}",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                logger.error(f"LocationUpdateCreate validation error: {e}")
+                return
+            except Exception as e:
+                # Send generic error back to driver
+                ws_manager = get_websocket_manager()
+                await ws_manager.send_to_connection(
+                    conn_info.connection_id,
+                    {
+                        "type": "location_update_error",
+                        "error": f"Error creating location update: {str(e)}",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                logger.error(f"Error creating LocationUpdateCreate: {e}", exc_info=True)
+                return
 
             # Use the same create_location_update method (ensures identical behavior)
             result = await self.create_location_update(location_data)
 
             logger.info(
-                f"✅ WebSocket location update successful: booking_id={data['booking_id']}, "
-                f"driver_id={data['driver_id']}, distance={result.distance_to_destination}km, "
-                f"eta={result.eta_minutes}min"
+                f"✅ WebSocket location update successful: driver_id={driver_id}, "
+                f"booking_id={result.booking_id or 'idle'}, "
+                f"distance={result.distance_to_destination}km, eta={result.eta_minutes}min"
             )
 
             # Send success confirmation back to driver
+            # Include active_booking info if driver is on booking, null if idle
             ws_manager = get_websocket_manager()
-            await ws_manager.send_to_connection(
-                conn_info.connection_id,
-                {
-                    "type": "location_update_ack",
-                    "update_id": str(result.update_id),
+            ack_response: dict[str, Any] = {
+                "type": "location_update_ack",
+                "update_id": str(result.update_id),
+                "timestamp": result.timestamp.isoformat(),
+            }
+
+            # Include booking info only if driver is on active booking
+            if result.booking_id:
+                ack_response["active_booking"] = {
+                    "booking_id": str(result.booking_id),
                     "distance_km": float(result.distance_to_destination)
                     if result.distance_to_destination
                     else None,
                     "eta_minutes": result.eta_minutes,
-                    "timestamp": result.timestamp.isoformat(),
-                },
-            )
+                }
+            else:
+                ack_response["active_booking"] = None
+
+            await ws_manager.send_to_connection(conn_info.connection_id, ack_response)
 
         except ValueError as e:
             # Invalid UUID or Decimal conversion
@@ -444,7 +553,7 @@ class LocationService:
                 {
                     "type": "location_update_error",
                     "error": f"Invalid data format: {str(e)}",
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                 },
             )
         except Exception as e:
@@ -456,6 +565,6 @@ class LocationService:
                 {
                     "type": "location_update_error",
                     "error": "Failed to process location update",
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                 },
             )
