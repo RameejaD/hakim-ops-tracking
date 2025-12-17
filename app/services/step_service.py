@@ -363,6 +363,33 @@ class StepService:
         if step.status != StepStatus.PENDING.value:
             raise ValueError(f"Cannot start step in status: {step.status}")
 
+        # Special validation for fix_car: must have check_car completed first (if check_car exists)
+        if step.step_name == "fix_car":
+            check_car_step = await self.db.execute(
+                select(DriverStep).where(
+                    and_(
+                        DriverStep.booking_id == booking_id,
+                        DriverStep.step_name == "check_car",
+                    )
+                )
+            )
+            check_car = check_car_step.scalars().first()
+            if check_car:
+                # If check_car exists, it must be completed before fix_car can start
+                if check_car.status != StepStatus.COMPLETED.value:
+                    raise ValueError(
+                        "Cannot start fix_car step: body checking (check_car) must be completed first"
+                    )
+                logger.info(
+                    f"fix_car step validation passed: check_car is completed for booking {booking_id}"
+                )
+            else:
+                # If check_car doesn't exist for this service type, log a warning but allow it
+                logger.warning(
+                    f"fix_car step started without check_car step for booking {booking_id} "
+                    f"(service type may not include body checking)"
+                )
+
         # Ensure previous steps are completed
         previous_steps = await self.db.execute(
             select(DriverStep).where(
@@ -491,21 +518,28 @@ class StepService:
             await self._send_driver_arrived_sms(booking_id)
 
         # Automatically start the next step when available and still pending
+        # Exception: fix_car step must be started manually by driver
         if next_step and next_step.status == StepStatus.PENDING.value:
-            try:
-                await self.start_step(
-                    booking_id=booking_id,
-                    step_id=next_step.step_id,
-                    actor_id=actor_id,
-                    actor_role=actor_role,
+            # Skip auto-start for fix_car - driver must start it manually
+            if next_step.step_name == "fix_car":
+                logger.info(
+                    "Skipping auto-start for fix_car step - driver must start manually after body checking is complete"
                 )
-            except ValueError as exc:  # pragma: no cover - defensive
-                logger.warning(
-                    "Failed to auto-start next step %s for booking %s: %s",
-                    next_step.step_name,
-                    booking_id,
-                    exc,
-                )
+            else:
+                try:
+                    await self.start_step(
+                        booking_id=booking_id,
+                        step_id=next_step.step_id,
+                        actor_id=actor_id,
+                        actor_role=actor_role,
+                    )
+                except ValueError as exc:  # pragma: no cover - defensive
+                    logger.warning(
+                        "Failed to auto-start next step %s for booking %s: %s",
+                        next_step.step_name,
+                        booking_id,
+                        exc,
+                    )
 
         return step
 
