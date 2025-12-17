@@ -399,6 +399,87 @@ async def initialize_steps(
         )
 
 
+def get_dynamic_display_name(
+    step_name: str,
+    step_status: str,
+    body_check_approval_status: Optional[str],
+    original_display_name: str,
+    service_type: Optional[str] = None,
+) -> str:
+    """
+    Compute dynamic display name based on step status and approval state.
+
+    For check_car step in Hakim Van:
+    - Photos Approved: "Car Checked" (regardless of step status - even if step is "completed")
+    - Photos Submitted (waiting approval): "Pending Approval" (regardless of step status - even if step is "completed")
+    - In Progress (no photos submitted): "Car Checking"
+    - Pending: "Car Check"
+
+    For Hakim Van specific steps:
+    - fix_car: in_progress → "Fixing Car", completed → "Car Fixed"
+    - payment_collection: completed → "Payment Completed"
+    - car_delivered_confirmation: in_progress → "Car Delivering", completed → "Car Delivered"
+
+    IMPORTANT: When frontend submits photos AND completes the step simultaneously:
+    - Step status = "completed"
+    - body_check_approval_status = "submitted"
+    - Result: "Pending Approval" ✓ (correct - photos are waiting for customer approval)
+
+    Once customer approves:
+    - Step status = "completed"
+    - body_check_approval_status = "approved"
+    - Result: "Car Checked" ✓ (correct - all done)
+    """
+    # Handle check_car step (applies to all service types)
+    if step_name == "check_car":
+        # Priority 1: If photos are approved, show "Car Checked" (regardless of step status)
+        # This handles: step completed + photos approved = "Car Checked"
+        if body_check_approval_status == "approved":
+            return "Car Checked"
+
+        # Priority 2: If photos are submitted (waiting for approval), show "Pending Approval" (regardless of step status)
+        # This handles: step completed + photos submitted = "Pending Approval" (waiting for customer)
+        if body_check_approval_status == "submitted":
+            return "Pending Approval"
+
+        # Priority 3: If step is in progress and no photos submitted yet, show "Car Checking"
+        if step_status == "in_progress":
+            return "Car Checking"
+
+        # Default: use original display name (e.g., "Car Check" for pending)
+        return original_display_name
+
+    # Handle Hakim Van specific step display names
+    if service_type == "hakim_van":
+        # fix_car step
+        if step_name == "fix_car":
+            if step_status == "completed":
+                return "Car Fixed"
+            elif step_status == "in_progress":
+                return "Fixing Car"
+            # pending: keep original "Fix Car"
+            return original_display_name
+
+        # payment_collection step
+        if step_name == "payment_collection":
+            if step_status == "completed":
+                return "Payment Completed"
+            # pending/in_progress: keep original "Payment Collection"
+            return original_display_name
+
+        # car_delivered_confirmation step
+        if step_name == "car_delivered_confirmation":
+            if step_status == "completed":
+                return "Car Delivered"
+            elif step_status == "in_progress":
+                return "Car Delivering"
+            # pending: keep original "Car Delivery"
+            return original_display_name
+
+    # Default: use original display name for all other cases
+    return original_display_name
+
+
 @router.get(
     "/bookings/{booking_id}/steps",
     response_model=List[StepResponse],
@@ -408,11 +489,46 @@ async def initialize_steps(
 async def get_booking_steps(
     booking_id: UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    user_auth: tuple = Depends(get_current_user_with_auth),
 ):
-    """Get all steps for a booking."""
+    """Get all steps for a booking with dynamic display names."""
+    current_user, authorization = user_auth
     service = get_step_service(db)
     steps = await service.get_steps(booking_id)
+
+    # Fetch body check approval status from booking-engagement
+    body_check_approval_status = None
+    try:
+        async with httpx.AsyncClient() as client:
+            # Call booking-engagement to get body check approval status
+            url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+            logger.info(f"Fetching body check status from: {url}")
+            logger.info(
+                f"Authorization header present: {bool(authorization)}, header length: {len(authorization) if authorization else 0}"
+            )
+            response = await client.get(
+                url, headers={"Authorization": authorization}, timeout=5.0
+            )
+            logger.info(
+                f"Body check status response: status={response.status_code}, body={response.text[:200]}"
+            )
+            if response.status_code == 200:
+                data = response.json()
+                # Handle both wrapped and direct response formats
+                if "data" in data:
+                    body_check_approval_status = data["data"].get(
+                        "body_check_approval_status"
+                    )
+                else:
+                    body_check_approval_status = data.get("body_check_approval_status")
+                logger.info(
+                    f"Extracted body_check_approval_status: {body_check_approval_status}"
+                )
+    except Exception as e:
+        logger.warning(
+            f"Failed to fetch body check approval status for booking {booking_id}: {e}"
+        )
+        # Continue without approval status
 
     return [
         StepResponse(
@@ -420,7 +536,13 @@ async def get_booking_steps(
             booking_id=s.booking_id,
             service_type=s.service_type,
             step_name=s.step_name,
-            step_display_name=s.step_display_name,
+            step_display_name=get_dynamic_display_name(
+                s.step_name,
+                s.status,
+                body_check_approval_status,
+                s.step_display_name,
+                s.service_type,
+            ),
             step_order=s.step_order,
             status=s.status,
             started_at=s.started_at,
@@ -463,21 +585,60 @@ async def get_step_summary(
 async def get_current_step(
     booking_id: UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    user_auth: tuple = Depends(get_current_user_with_auth),
 ):
-    """Get current active step."""
+    """Get current active step with dynamic display name."""
+    current_user, authorization = user_auth
     service = get_step_service(db)
     step = await service.get_current_step(booking_id)
 
     if not step:
         return None
 
+    # Fetch body check approval status from booking-engagement
+    body_check_approval_status = None
+    try:
+        async with httpx.AsyncClient() as client:
+            url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+            logger.info(f"[get_current_step] Fetching body check status from: {url}")
+            logger.info(
+                f"[get_current_step] Authorization header present: {bool(authorization)}, header length: {len(authorization) if authorization else 0}"
+            )
+            response = await client.get(
+                url, headers={"Authorization": authorization}, timeout=5.0
+            )
+            logger.info(
+                f"[get_current_step] Body check status response: status={response.status_code}, body={response.text[:200]}"
+            )
+            if response.status_code == 200:
+                data = response.json()
+                # Handle both wrapped and direct response formats
+                if "data" in data:
+                    body_check_approval_status = data["data"].get(
+                        "body_check_approval_status"
+                    )
+                else:
+                    body_check_approval_status = data.get("body_check_approval_status")
+                logger.info(
+                    f"[get_current_step] Extracted body_check_approval_status: {body_check_approval_status}, step={step.step_name}, status={step.status}"
+                )
+    except Exception as e:
+        logger.warning(
+            f"Failed to fetch body check approval status for booking {booking_id}: {e}"
+        )
+
     return StepResponse(
         step_id=step.step_id,
         booking_id=step.booking_id,
         service_type=step.service_type,
         step_name=step.step_name,
-        step_display_name=step.step_display_name,
+        step_display_name=get_dynamic_display_name(
+            step.step_name,
+            step.status,
+            body_check_approval_status,
+            step.step_display_name,
+            step.service_type,
+        ),
         step_order=step.step_order,
         status=step.status,
         started_at=step.started_at,
@@ -575,12 +736,61 @@ async def update_step(
                 detail="Invalid action. Must be one of: start, complete, skip",
             )
 
+        # Fetch body check approval status from booking-engagement for dynamic display name
+        # This is critical: even if step is "completed", if photos are "submitted" (waiting approval),
+        # the display name should show "Pending Approval" instead of "Car Checked"
+        body_check_approval_status = None
+        try:
+            async with httpx.AsyncClient() as client:
+                url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+                logger.info(
+                    f"[update_step] Fetching body check status from: {url}, step_status={step.status}, step_name={step.step_name}"
+                )
+                logger.info(
+                    f"[update_step] Authorization header present: {bool(authorization)}, header length: {len(authorization) if authorization else 0}"
+                )
+                response = await client.get(
+                    url, headers={"Authorization": authorization}, timeout=5.0
+                )
+                logger.info(
+                    f"[update_step] Body check status response: status={response.status_code}, body={response.text[:200]}"
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    # Handle both wrapped and direct response formats
+                    if "data" in data:
+                        body_check_approval_status = data["data"].get(
+                            "body_check_approval_status"
+                        )
+                    else:
+                        body_check_approval_status = data.get(
+                            "body_check_approval_status"
+                        )
+                    logger.info(
+                        f"[update_step] Extracted body_check_approval_status: {body_check_approval_status}, step_name={step.step_name}, step_status={step.status}"
+                    )
+                else:
+                    logger.warning(
+                        f"[update_step] Failed to fetch body check status: HTTP {response.status_code}"
+                    )
+        except Exception as e:
+            logger.warning(
+                f"Failed to fetch body check approval status for booking {booking_id}: {e}",
+                exc_info=True,
+            )
+
         return StepResponse(
             step_id=step.step_id,
             booking_id=step.booking_id,
             service_type=step.service_type,
             step_name=step.step_name,
-            step_display_name=step.step_display_name,
+            step_display_name=get_dynamic_display_name(
+                step.step_name,
+                step.status,
+                body_check_approval_status,
+                step.step_display_name,
+                step.service_type,
+            ),
             step_order=step.step_order,
             status=step.status,
             started_at=step.started_at,
@@ -609,9 +819,10 @@ async def update_step_metadata(
     step_id: UUID,
     metadata: StepMetadataUpdate,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    user_auth: tuple = Depends(get_current_user_with_auth),
 ):
     """Update step metadata."""
+    current_user, authorization = user_auth
     service = get_step_service(db)
     actor_id = UUID(current_user.get("sub"))
     actor_role = get_actor_role(current_user)
@@ -625,12 +836,61 @@ async def update_step_metadata(
             actor_role=actor_role,
         )
 
+        # Fetch body check approval status from booking-engagement for dynamic display name
+        # This is critical: even if step is "completed", if photos are "submitted" (waiting approval),
+        # the display name should show "Pending Approval" instead of "Car Checked"
+        body_check_approval_status = None
+        try:
+            async with httpx.AsyncClient() as client:
+                url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+                logger.info(
+                    f"[update_step_metadata] Fetching body check status from: {url}, step_status={step.status}, step_name={step.step_name}"
+                )
+                logger.info(
+                    f"[update_step_metadata] Authorization header present: {bool(authorization)}, header length: {len(authorization) if authorization else 0}"
+                )
+                response = await client.get(
+                    url, headers={"Authorization": authorization}, timeout=5.0
+                )
+                logger.info(
+                    f"[update_step_metadata] Body check status response: status={response.status_code}, body={response.text[:200]}"
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    # Handle both wrapped and direct response formats
+                    if "data" in data:
+                        body_check_approval_status = data["data"].get(
+                            "body_check_approval_status"
+                        )
+                    else:
+                        body_check_approval_status = data.get(
+                            "body_check_approval_status"
+                        )
+                    logger.info(
+                        f"[update_step_metadata] Extracted body_check_approval_status: {body_check_approval_status}, step_name={step.step_name}, step_status={step.status}"
+                    )
+                else:
+                    logger.warning(
+                        f"[update_step_metadata] Failed to fetch body check status: HTTP {response.status_code}"
+                    )
+        except Exception as e:
+            logger.warning(
+                f"Failed to fetch body check approval status for booking {booking_id}: {e}",
+                exc_info=True,
+            )
+
         return StepResponse(
             step_id=step.step_id,
             booking_id=step.booking_id,
             service_type=step.service_type,
             step_name=step.step_name,
-            step_display_name=step.step_display_name,
+            step_display_name=get_dynamic_display_name(
+                step.step_name,
+                step.status,
+                body_check_approval_status,
+                step.step_display_name,
+                step.service_type,
+            ),
             step_order=step.step_order,
             status=step.status,
             started_at=step.started_at,
