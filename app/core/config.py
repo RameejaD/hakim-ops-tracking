@@ -69,7 +69,7 @@ elif settings.ENVIRONMENT == "local":
     BOOKING_ENGAGEMENT_BASE_URL = "http://127.0.0.1:8001/bookings/v1"
 else:
     # Use Docker container name for internal network communication
-    BOOKING_ENGAGEMENT_BASE_URL = "http://hakim-booking-engagement:8001/bookings/v1"
+    BOOKING_ENGAGEMENT_BASE_URL = "http://hakim_booking_engagement:8001/bookings/v1"
 
 if settings.CUSTOMER_MANAGMENT_BASE_URL:
     CUSTOMER_MANAGMENT_BASE_URL = settings.CUSTOMER_MANAGMENT_BASE_URL
