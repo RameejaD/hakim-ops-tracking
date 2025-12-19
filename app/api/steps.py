@@ -721,6 +721,7 @@ async def update_step(
                 actor_id=actor_id,
                 actor_role=actor_role,
                 metadata=metadata,
+                authorization=authorization,
             )
         elif request.action == "skip":
             step = await service.skip_step(
