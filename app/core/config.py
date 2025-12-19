@@ -79,6 +79,15 @@ else:
     # Use Docker container name for internal network communication
     CUSTOMER_MANAGMENT_BASE_URL = "http://hakim-customers-partners:8000/customers/v1"
 
+# Personnel service URL (same as customers-partners)
+if settings.CUSTOMER_MANAGMENT_BASE_URL:
+    CUSTOMERS_PARTNERS_BASE_URL = settings.CUSTOMER_MANAGMENT_BASE_URL
+elif settings.ENVIRONMENT == "local":
+    CUSTOMERS_PARTNERS_BASE_URL = "http://127.0.0.1:8000/customers"
+else:
+    # Use Docker container name for internal network communication
+    CUSTOMERS_PARTNERS_BASE_URL = "http://hakim-customers-partners:8000/customers"
+
 
 def get_settings() -> Settings:
     """Get settings instance."""

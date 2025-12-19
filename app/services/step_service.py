@@ -442,6 +442,7 @@ class StepService:
         actor_id: UUID,
         actor_role: ActorRole,
         metadata: Optional[dict] = None,
+        authorization: Optional[str] = None,
     ) -> DriverStep:
         """
         Complete a step (transition from pending/in_progress to completed).
@@ -467,6 +468,77 @@ class StepService:
             StepStatus.PENDING.value,
         ):
             raise ValueError(f"Cannot complete step in status: {step.status}")
+
+        # Check if car_delivered_confirmation step requires customer approval
+        if step.step_name == "car_delivered_confirmation":
+            # Check if customer has confirmed receipt
+            import httpx
+            from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+
+            try:
+                async with httpx.AsyncClient() as client:
+                    dispatch_url = (
+                        f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}"
+                    )
+                    headers = {"Authorization": authorization} if authorization else {}
+
+                    logger.info(
+                        f"Checking customer receipt for booking {booking_id}, "
+                        f"has_authorization={bool(authorization)}, url={dispatch_url}"
+                    )
+
+                    response = await client.get(
+                        dispatch_url, headers=headers, timeout=5.0
+                    )
+
+                    if response.status_code == 200:
+                        response_data = response.json()
+                        if "data" in response_data:
+                            response_data = response_data["data"]
+
+                        # The endpoint returns a list of dispatches, get the most recent active one
+                        dispatches = response_data.get("dispatches", [])
+                        if not dispatches:
+                            raise ValueError(
+                                "No dispatch found for this booking. Cannot verify customer receipt."
+                            )
+
+                        # Get the most recent dispatch (they're ordered by created_at desc)
+                        current_dispatch = dispatches[0]
+
+                        # Debug: Log what we received
+                        customer_received_at = current_dispatch.get(
+                            "customer_received_at"
+                        )
+                        logger.info(
+                            f"Dispatch data for booking {booking_id}: "
+                            f"dispatch_id={current_dispatch.get('dispatch_id')}, "
+                            f"customer_received_at={customer_received_at}"
+                        )
+
+                        # Check if customer has confirmed receipt
+                        if not customer_received_at:
+                            raise ValueError(
+                                "Cannot complete delivery: Customer has not confirmed receiving the car yet. Please ask the customer to confirm receipt first."
+                            )
+                    else:
+                        # If we can't verify, don't allow completion
+                        logger.error(
+                            f"Failed to fetch dispatch for booking {booking_id}: {response.status_code} - {response.text}"
+                        )
+                        raise ValueError(
+                            f"Cannot verify customer receipt status (Error {response.status_code}). Please contact support."
+                        )
+            except httpx.HTTPError as e:
+                logger.error(
+                    f"HTTP error checking customer approval for booking {booking_id}: {e}"
+                )
+                raise ValueError(
+                    "Network error while verifying customer receipt. Please check your connection and try again."
+                )
+            except ValueError:
+                # Re-raise ValueError (validation errors)
+                raise
 
         # Check if step requires approval and has pending approval
         if step.step_data and step.step_data.get("requires_approval"):
@@ -527,6 +599,10 @@ class StepService:
                 )
             else:
                 try:
+                    logger.info(
+                        f"Auto-starting next step: {next_step.step_name} (order {next_step.step_order}) "
+                        f"for booking {booking_id}"
+                    )
                     await self.start_step(
                         booking_id=booking_id,
                         step_id=next_step.step_id,
@@ -539,6 +615,88 @@ class StepService:
                         next_step.step_name,
                         booking_id,
                         exc,
+                    )
+        elif next_step:
+            logger.info(
+                f"Next step {next_step.step_name} already started (status: {next_step.status})"
+            )
+        else:
+            logger.info(f"No next step found - {step.step_name} is the final step")
+
+        # Auto-complete dispatch when last step is completed
+        if not next_step and step.status == StepStatus.COMPLETED.value:
+            # This is the last step, check if all previous steps are completed
+            all_steps = await self.db.execute(
+                select(DriverStep)
+                .where(DriverStep.booking_id == booking_id)
+                .order_by(DriverStep.step_order)
+            )
+            all_steps_list = all_steps.scalars().all()
+
+            # Check if all steps are completed
+            all_completed = all(
+                s.status == StepStatus.COMPLETED.value for s in all_steps_list
+            )
+
+            if all_completed:
+                # Auto-complete the dispatch
+                import httpx
+                from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+
+                try:
+                    headers = {"Authorization": authorization} if authorization else {}
+                    async with httpx.AsyncClient() as client:
+                        # First, get the dispatch_id for this booking
+                        dispatch_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}"
+                        dispatch_response = await client.get(
+                            dispatch_url, headers=headers, timeout=5.0
+                        )
+
+                        if dispatch_response.status_code == 200:
+                            dispatch_data = dispatch_response.json()
+                            # Handle wrapped response format
+                            if "data" in dispatch_data:
+                                dispatch_data = dispatch_data["data"]
+
+                            # The endpoint returns a list of dispatches, get the most recent active one
+                            dispatches = dispatch_data.get("dispatches", [])
+                            if dispatches:
+                                current_dispatch = dispatches[
+                                    0
+                                ]  # First one is most recent
+                                dispatch_id = current_dispatch.get("dispatch_id")
+                            else:
+                                dispatch_id = None
+
+                            if dispatch_id:
+                                # Now complete the dispatch using the correct endpoint
+                                complete_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/{dispatch_id}/complete"
+                                response = await client.patch(
+                                    complete_url, headers=headers, timeout=10.0
+                                )
+
+                                if response.status_code in (200, 201):
+                                    logger.info(
+                                        f"Auto-completed dispatch {dispatch_id} for booking {booking_id} after last step completion"
+                                    )
+                                else:
+                                    logger.error(
+                                        f"Failed to auto-complete dispatch {dispatch_id} for booking {booking_id}: "
+                                        f"{response.status_code} - {response.text}"
+                                    )
+                            else:
+                                logger.error(
+                                    f"Could not find dispatch_id in response for booking {booking_id}"
+                                )
+                        else:
+                            logger.error(
+                                f"Failed to fetch dispatch for booking {booking_id}: "
+                                f"{dispatch_response.status_code} - {dispatch_response.text}"
+                            )
+
+                except httpx.HTTPError as e:
+                    logger.error(
+                        f"HTTP error auto-completing dispatch for booking {booking_id}: {e}"
                     )
 
         return step
@@ -684,12 +842,15 @@ class StepService:
     ) -> Optional[DriverStep]:
         """Get the next step after the current one."""
         result = await self.db.execute(
-            select(DriverStep).where(
+            select(DriverStep)
+            .where(
                 and_(
                     DriverStep.booking_id == booking_id,
-                    DriverStep.step_order == current_order + 1,
+                    DriverStep.step_order > current_order,
                 )
             )
+            .order_by(DriverStep.step_order.asc())
+            .limit(1)
         )
         return result.scalars().first()
 

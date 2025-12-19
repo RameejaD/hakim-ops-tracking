@@ -209,45 +209,89 @@ class LocationService:
                     # Use average city speed (40 km/h)
                     eta_minutes = self.calculate_eta(distance_km, 40.0)
 
-        # Create location update record
-        location_update = LocationUpdate(
-            booking_id=booking_id,  # Null if driver is idle
-            driver_id=location_data.driver_id,
-            latitude=location_data.latitude,
-            longitude=location_data.longitude,
-            accuracy=location_data.accuracy,
-            speed=location_data.speed,
-            heading=location_data.heading,
-            distance_to_destination=Decimal(str(distance_km)) if distance_km else None,
-            eta_minutes=eta_minutes,
-            is_moving=location_data.is_moving,
-            timestamp=datetime.now(timezone.utc),
-        )
+        # ============================================================================
+        # COMMENTED OUT: Save to LocationUpdate table (can be re-enabled in future)
+        # ============================================================================
+        # # Create location update record
+        # location_update = LocationUpdate(
+        #     booking_id=booking_id,  # Null if driver is idle
+        #     driver_id=location_data.driver_id,
+        #     latitude=location_data.latitude,
+        #     longitude=location_data.longitude,
+        #     accuracy=location_data.accuracy,
+        #     speed=location_data.speed,
+        #     heading=location_data.heading,
+        #     distance_to_destination=Decimal(str(distance_km)) if distance_km else None,
+        #     eta_minutes=eta_minutes,
+        #     is_moving=location_data.is_moving,
+        #     timestamp=datetime.now(timezone.utc),
+        # )
+        #
+        # # Set the geometry point using raw SQL
+        # self.db.add(location_update)
+        # await self.db.flush()
+        #
+        # # Update the location field with PostGIS point
+        # await self.db.execute(
+        #     text("""
+        #         UPDATE location_updates
+        #         SET location = ST_SetSRID(ST_MakePoint(:longitude, :latitude), 4326)
+        #         WHERE update_id = :update_id
+        #     """),
+        #     {
+        #         "longitude": float(location_data.longitude),
+        #         "latitude": float(location_data.latitude),
+        #         "update_id": str(location_update.update_id),
+        #     },
+        # )
+        #
+        # await self.db.commit()
+        # await self.db.refresh(location_update)
 
-        # Set the geometry point using raw SQL
-        self.db.add(location_update)
-        await self.db.flush()
+        # Create a mock location_update object for broadcast (without saving to DB)
+        from uuid import uuid4
 
-        # Update the location field with PostGIS point
-        await self.db.execute(
-            text("""
-                UPDATE location_updates
-                SET location = ST_SetSRID(ST_MakePoint(:longitude, :latitude), 4326)
-                WHERE update_id = :update_id
-            """),
+        now = datetime.now(timezone.utc)
+        location_update = type(
+            "LocationUpdate",
+            (),
             {
-                "longitude": float(location_data.longitude),
-                "latitude": float(location_data.latitude),
-                "update_id": str(location_update.update_id),
+                "update_id": uuid4(),
+                "booking_id": booking_id,
+                "driver_id": location_data.driver_id,
+                "latitude": location_data.latitude,
+                "longitude": location_data.longitude,
+                "accuracy": location_data.accuracy,
+                "speed": location_data.speed,
+                "heading": location_data.heading,
+                "distance_to_destination": Decimal(str(distance_km))
+                if distance_km
+                else None,
+                "eta_minutes": eta_minutes,
+                "is_moving": location_data.is_moving,
+                "timestamp": now,
+                "created_at": now,
             },
+        )()
+
+        # Update Personnel last_location (with throttling)
+        should_update = await self._should_update_personnel_location(
+            driver_id=location_data.driver_id,
+            current_lat=location_data.latitude,
+            current_lon=location_data.longitude,
         )
 
-        await self.db.commit()
-        await self.db.refresh(location_update)
+        if should_update:
+            await self._update_personnel_last_location(
+                driver_id=location_data.driver_id,
+                latitude=location_data.latitude,
+                longitude=location_data.longitude,
+            )
 
         logger.info(
-            f"Location update created: booking_id={location_data.booking_id}, "
-            f"driver_id={location_data.driver_id}, distance={distance_km}km, eta={eta_minutes}min"
+            f"Location update processed: booking_id={booking_id}, "
+            f"driver_id={location_data.driver_id}, distance={distance_km}km, eta={eta_minutes}min, "
+            f"personnel_updated={should_update}"
         )
 
         # Broadcast location update via WebSocket
@@ -568,3 +612,203 @@ class LocationService:
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 },
             )
+
+    async def _should_update_personnel_location(
+        self,
+        driver_id: UUID,
+        current_lat: Decimal,
+        current_lon: Decimal,
+    ) -> bool:
+        """
+        Determine if Personnel last_location should be updated using hybrid throttling.
+
+        Returns True if EITHER:
+        - More than 2 minutes since last update, OR
+        - Moved more than 500 meters from last stored location
+
+        This reduces DB writes by ~90% compared to updating every ping.
+
+        Args:
+            driver_id: Keycloak user_id (will be converted to personnel_id)
+        """
+        import httpx
+        from app.core.config import CUSTOMERS_PARTNERS_BASE_URL
+
+        try:
+            # First, get personnel_id from user_id
+            async with httpx.AsyncClient() as client:
+                # Get personnel by user_id
+                personnel_response = await client.get(
+                    f"{CUSTOMERS_PARTNERS_BASE_URL}/v1/personnel/by-user/{driver_id}",
+                    timeout=5.0,
+                )
+
+                if personnel_response.status_code != 200:
+                    logger.warning(f"Could not find personnel for user_id {driver_id}")
+                    return False  # Skip update if personnel not found
+
+                response_data = personnel_response.json().get("data", {})
+                # Handle double-wrapped response
+                if "data" in response_data:
+                    personnel_data = response_data["data"]
+                else:
+                    personnel_data = response_data
+
+                personnel_id = personnel_data.get("personnel_id")
+
+                if not personnel_id:
+                    logger.warning(
+                        f"No personnel_id found for user_id {driver_id}, response: {response_data}"
+                    )
+                    return False
+
+                # Now check location with personnel_id
+                response = await client.get(
+                    f"{CUSTOMERS_PARTNERS_BASE_URL}/v1/personnel/{personnel_id}/location",
+                    timeout=5.0,
+                )
+
+                if response.status_code != 200:
+                    # Update if we can't fetch current data
+                    return True
+
+                response_data = response.json().get("data", {})
+                # Handle double-wrapped response
+                if "data" in response_data:
+                    data = response_data["data"]
+                else:
+                    data = response_data
+
+                last_update_str = data.get("last_location_update")
+                last_coords = data.get("last_location_coordinates")
+
+                logger.info(
+                    f"Throttling check for personnel {personnel_id}: last_update={last_update_str}, last_coords={last_coords}"
+                )
+
+                # No previous update, should update
+                if not last_update_str:
+                    logger.debug(
+                        "Personnel location update: no previous update, updating"
+                    )
+                    return True
+
+                # Check time threshold (2 minutes = 120 seconds)
+                last_time = datetime.fromisoformat(
+                    last_update_str.replace("Z", "+00:00")
+                )
+                time_diff = (datetime.now(timezone.utc) - last_time).total_seconds()
+                if time_diff > 120:
+                    logger.debug(
+                        f"Personnel location update: time threshold met ({time_diff:.0f}s)"
+                    )
+                    return True
+
+                # Check distance threshold (500 meters = 0.5 km)
+                if last_coords:
+                    # Parse "24.7136, 46.6753" format
+                    parts = last_coords.split(",")
+                    if len(parts) == 2:
+                        last_lat = float(parts[0].strip())
+                        last_lon = float(parts[1].strip())
+
+                        distance_km = self.calculate_distance(
+                            float(current_lat), float(current_lon), last_lat, last_lon
+                        )
+
+                        if distance_km > 0.5:  # 500 meters
+                            logger.debug(
+                                f"Personnel location update: distance threshold met ({distance_km:.2f}km)"
+                            )
+                            return True
+                else:
+                    # No coordinates stored but timestamp exists - update to store coordinates
+                    logger.debug(
+                        "Personnel location update: timestamp exists but no coordinates, updating"
+                    )
+                    return True
+
+                # Neither threshold met, skip update
+                logger.debug(
+                    f"Personnel location update: throttled (time_diff={time_diff:.0f}s, distance check skipped or < 500m)"
+                )
+                return False
+
+        except Exception as e:
+            logger.error(f"Error checking personnel location throttling: {e}")
+            # Update on error to be safe
+            return True
+
+    async def _update_personnel_last_location(
+        self,
+        driver_id: UUID,
+        latitude: Decimal,
+        longitude: Decimal,
+        address: str | None = None,
+    ) -> None:
+        """
+        Update Personnel last_location in customers-partners service.
+
+        This method is called only when throttling conditions are met
+        (time > 2min OR distance > 500m).
+
+        Args:
+            driver_id: Keycloak user_id (will be converted to personnel_id)
+        """
+        import httpx
+        from app.core.config import CUSTOMERS_PARTNERS_BASE_URL
+
+        try:
+            async with httpx.AsyncClient() as client:
+                # First, get personnel_id from user_id
+                personnel_response = await client.get(
+                    f"{CUSTOMERS_PARTNERS_BASE_URL}/v1/personnel/by-user/{driver_id}",
+                    timeout=5.0,
+                )
+
+                if personnel_response.status_code != 200:
+                    logger.warning(f"Could not find personnel for user_id {driver_id}")
+                    return
+
+                response_data = personnel_response.json().get("data", {})
+                # Handle double-wrapped response
+                if "data" in response_data:
+                    personnel_data = response_data["data"]
+                else:
+                    personnel_data = response_data
+
+                personnel_id = personnel_data.get("personnel_id")
+
+                if not personnel_id:
+                    logger.warning(
+                        f"No personnel_id found for user_id {driver_id}, response: {response_data}"
+                    )
+                    return
+
+                # Update location with personnel_id
+                payload = {
+                    "last_location_coordinates": f"{latitude}, {longitude}",
+                    "last_location_update": datetime.now(timezone.utc).isoformat(),
+                }
+
+                if address:
+                    payload["last_location_address"] = address
+
+                response = await client.patch(
+                    f"{CUSTOMERS_PARTNERS_BASE_URL}/v1/personnel/{personnel_id}/location",
+                    json=payload,
+                    timeout=5.0,
+                )
+
+                if response.status_code == 200:
+                    logger.info(
+                        f"Updated personnel location: user_id={driver_id}, personnel_id={personnel_id}, coords={latitude},{longitude}"
+                    )
+                else:
+                    logger.warning(
+                        f"Failed to update personnel location: {response.status_code}, {response.text}"
+                    )
+
+        except Exception as e:
+            logger.error(f"Error updating personnel location: {e}")
+            # Don't fail the location update if personnel update fails
