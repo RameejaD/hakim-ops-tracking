@@ -39,6 +39,9 @@ class EventType(str, Enum):
     # Approval events
     APPROVAL_PRICE_REQUESTED = "approval.price_requested"
     APPROVAL_PRICE_RESPONSE = "approval.price_response"
+    APPROVAL_REQUESTED = "approval.requested"
+    APPROVAL_RESPONSE = "approval.response"
+    APPROVAL_EXPIRED = "approval.expired"
 
     # Payment events
     PAYMENT_INITIATED = "payment.initiated"
@@ -54,10 +57,6 @@ class EventType(str, Enum):
     # Inspection events
     INSPECTION_STARTED = "inspection.started"
     INSPECTION_IMAGE_UPLOADED = "inspection.image_uploaded"
-
-    # Approval events (extended)
-    APPROVAL_REQUESTED = "approval.requested"
-    APPROVAL_RESPONSE = "approval.response"
 
     # Rating events
     BOOKING_RATING_SUBMITTED = "booking.rating_submitted"
@@ -88,6 +87,9 @@ class EventMetadata(BaseModel):
     actor_id: UUID = Field(..., description="User who triggered the event")
     actor_role: ActorRole = Field(..., description="Role of the actor")
     booking_id: UUID = Field(..., description="Related booking ID")
+    dispatch_id: Optional[UUID] = Field(
+        None, description="Related dispatch ID (if applicable)"
+    )
     synced_from_offline: bool = Field(
         default=False, description="Whether synced from offline"
     )

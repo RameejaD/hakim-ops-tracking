@@ -958,6 +958,41 @@ class StepService:
         except Exception as e:
             logger.error(f"Failed to send driver en route SMS: {e}", exc_info=True)
 
+    async def _get_dispatch_id_for_booking(self, booking_id: UUID) -> Optional[UUID]:
+        """
+        Get the active dispatch_id for a booking.
+        Makes an HTTP request to booking-engagement service.
+        """
+        try:
+            import httpx
+            from app.core.config import settings
+
+            # Use the booking engagement base URL from config
+            base_url = getattr(
+                settings,
+                "BOOKING_ENGAGEMENT_BASE_URL",
+                "http://localhost:8001/bookings/v1",
+            )
+
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{base_url}/dispatches/booking/{booking_id}"
+                )
+
+                if response.status_code == 200:
+                    dispatches = response.json()
+                    # Find the active dispatch (ACCEPTED or IN_PROGRESS)
+                    for dispatch in dispatches:
+                        if dispatch.get("status") in ["ACCEPTED", "IN_PROGRESS"]:
+                            return UUID(dispatch["dispatch_id"])
+
+                logger.debug(f"No active dispatch found for booking {booking_id}")
+                return None
+
+        except Exception as e:
+            logger.warning(f"Failed to fetch dispatch_id for booking {booking_id}: {e}")
+            return None
+
     async def _publish_step_event(
         self,
         step: DriverStep,
@@ -972,6 +1007,9 @@ class StepService:
             EventType.DRIVER_STEP_UPDATED,
             include_admin=True,
         )
+
+        # Fetch dispatch_id from booking service
+        dispatch_id = await self._get_dispatch_id_for_booking(step.booking_id)
 
         await publish_event(
             event_type=EventType.DRIVER_STEP_UPDATED,
@@ -994,6 +1032,7 @@ class StepService:
                 else False,
             },
             target_rooms=target_rooms,
+            dispatch_id=dispatch_id,
         )
 
 

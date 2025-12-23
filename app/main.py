@@ -40,6 +40,16 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Failed to start SQS consumer: {e}")
 
+    # Start role-based SQS consumers for guaranteed delivery (production only)
+    if not settings.EVENTS_LOCAL_MODE:
+        try:
+            from app.consumers.role_sqs_consumer import start_role_consumers
+
+            await start_role_consumers()
+            logger.info("Role-based SQS consumers started")
+        except Exception as e:
+            logger.warning(f"Failed to start role-based SQS consumers: {e}")
+
     # Start approval timeout service
     try:
         timeout_service = get_approval_timeout_service()
@@ -47,6 +57,14 @@ async def lifespan(app: FastAPI):
         logger.info("Approval timeout service started")
     except Exception as e:
         logger.warning(f"Failed to start approval timeout service: {e}")
+
+    # Start event persister workers for DB + SNS persistence
+    try:
+        from app.workers.event_persister import start_event_persister_workers
+
+        await start_event_persister_workers()
+    except Exception as e:
+        logger.error(f"Failed to start event persister workers: {e}", exc_info=True)
 
     # Register WebSocket handlers
     try:
@@ -76,12 +94,28 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Application shutting down")
 
+    # Stop event persister workers
+    try:
+        from app.workers.event_persister import stop_event_persister_workers
+
+        await stop_event_persister_workers()
+    except Exception as e:
+        logger.warning(f"Error stopping event persister workers: {e}")
+
     # Stop approval timeout service
     try:
         timeout_service = get_approval_timeout_service()
         await timeout_service.stop()
     except Exception as e:
         logger.warning(f"Error stopping approval timeout service: {e}")
+
+    # Stop role-based SQS consumers
+    try:
+        from app.consumers.role_sqs_consumer import stop_role_consumers
+
+        await stop_role_consumers()
+    except Exception as e:
+        logger.warning(f"Error stopping role-based SQS consumers: {e}")
 
     # Stop SQS consumer
     try:

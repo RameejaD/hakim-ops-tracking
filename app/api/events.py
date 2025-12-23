@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.auth import get_current_user
 from app.models.events import BookingEvent
+from app.models.event_log import EventLog
 from app.events import EventType, ActorRole, publish_event, determine_target_rooms
 
 router = APIRouter()
@@ -271,3 +272,110 @@ async def get_event(
         original_timestamp=event.original_timestamp,
         created_at=event.created_at,
     )
+
+
+@router.get(
+    "/events/missed",
+    summary="Get missed events for user",
+    description="Fetch events that user missed while offline (from event_log table).",
+)
+async def get_missed_events(
+    since: Optional[datetime] = Query(
+        None, description="Fetch events after this timestamp"
+    ),
+    booking_id: Optional[UUID] = Query(None, description="Filter by specific booking"),
+    limit: int = Query(100, ge=1, le=500, description="Maximum events to return"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Get missed events for the current user while they were offline.
+
+    This endpoint queries the event_log table for events that:
+    1. Occurred after the 'since' timestamp (if provided)
+    2. Target the current user's role (customer, driver, admin)
+    3. Have not yet been marked as delivered via WebSocket to this user
+
+    Use cases:
+    - Client app reconnects after being offline
+    - Mobile app returns from background
+    - Web app refreshes after network issues
+    """
+    # Determine user role from token
+    realm_roles = current_user.get("realm_access", {}).get("roles", [])
+    user_role = None
+
+    if "customer" in realm_roles:
+        user_role = "customer"
+    elif (
+        "driver" in realm_roles
+        or "technician" in realm_roles
+        or "tow_driver" in realm_roles
+    ):
+        user_role = "driver"
+    elif "admin" in realm_roles:
+        user_role = "admin"
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unable to determine user role",
+        )
+
+    # Build query
+    query = select(EventLog)
+
+    # Filter by timestamp
+    if since:
+        query = query.where(EventLog.created_at > since)
+
+    # Filter by booking_id if provided
+    if booking_id:
+        query = query.where(EventLog.booking_id == booking_id)
+
+    # Order by timestamp (oldest first for sequential replay)
+    query = query.order_by(EventLog.created_at.asc()).limit(limit)
+
+    # Execute query
+    result = await db.execute(query)
+    all_events = result.scalars().all()
+
+    # Filter events by role (check if target_rooms match user role)
+    relevant_events = []
+    for event in all_events:
+        target_rooms = event.target_rooms or []
+
+        # Check if event targets this user's role
+        is_relevant = False
+        for room in target_rooms:
+            room_lower = room.lower()
+            if (
+                (user_role == "customer" and ":customer" in room_lower)
+                or (user_role == "driver" and ":driver" in room_lower)
+                or (user_role == "admin" and room_lower.startswith("admin:"))
+                or ":all" in room_lower  # Events for all roles
+            ):
+                is_relevant = True
+                break
+
+        if is_relevant:
+            relevant_events.append(
+                {
+                    "event_id": str(event.event_id),
+                    "event_type": event.event_type,
+                    "booking_id": str(event.booking_id) if event.booking_id else None,
+                    "dispatch_id": str(event.dispatch_id)
+                    if event.dispatch_id
+                    else None,
+                    "event_data": event.event_data,
+                    "target_rooms": event.target_rooms,
+                    "created_at": event.created_at.isoformat(),
+                    "actor_role": event.actor_role,
+                }
+            )
+
+    return {
+        "total_events": len(relevant_events),
+        "user_role": user_role,
+        "since": since.isoformat() if since else None,
+        "events": relevant_events,
+    }

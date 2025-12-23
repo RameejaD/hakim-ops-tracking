@@ -151,7 +151,9 @@ class EventPublisher:
         target_rooms: Optional[list[str]] = None,
     ) -> bool:
         """
-        Publish an event to SNS or Redis pub/sub.
+        Publish an event using triple-write strategy:
+        1. Enqueue for background processing (PostgreSQL + SNS)
+        2. Publish to Redis for real-time WebSocket delivery
 
         Args:
             event: The event to publish
@@ -184,12 +186,51 @@ class EventPublisher:
 
             message_json = json.dumps(message, cls=UUIDEncoder)
 
+            # =========================================================
+            # WRITE 1: Enqueue for Background Processing (DB + SNS)
+            # =========================================================
+            try:
+                from app.workers.event_persister import enqueue_event
+
+                event_payload = {
+                    "event_type": event.metadata.event_type,
+                    "event_data": event_data.get("data", {}),
+                    "target_rooms": target_rooms or [],
+                    "booking_id": str(event.metadata.booking_id)
+                    if event.metadata.booking_id
+                    else None,
+                    "dispatch_id": str(event.metadata.dispatch_id)
+                    if event.metadata.dispatch_id
+                    else None,
+                    "actor_id": str(event.metadata.actor_id)
+                    if event.metadata.actor_id
+                    else None,
+                    "actor_role": event.metadata.actor_role,
+                    "enqueued_at": datetime.now(timezone.utc).isoformat(),
+                }
+
+                await enqueue_event(event_payload)
+                logger.info(
+                    f"📥 [1/2] Enqueued event for background processing: {event.metadata.event_type}"
+                )
+
+            except Exception as e:
+                logger.error(f"❌ [1/2] Failed to enqueue event: {e}", exc_info=True)
+                # Continue with Redis even if enqueue fails
+
+            # =========================================================
+            # WRITE 2: Publish to Redis (WebSocket real-time)
+            # =========================================================
             if settings.EVENTS_LOCAL_MODE:
                 # Use Redis pub/sub for local development
                 return await self._publish_to_redis(event, message_json, target_rooms)
             else:
-                # Use SNS for production
-                return await self._publish_to_sns(event, message_json)
+                # Use SNS for production (optional - can keep Redis only)
+                redis_result = await self._publish_to_redis(
+                    event, message_json, target_rooms
+                )
+                # SNS is now handled by background worker, so just return Redis result
+                return redis_result
 
         except Exception as e:
             logger.error(f"Failed to publish event: {e}", exc_info=True)
@@ -286,6 +327,7 @@ async def publish_event(
     actor_role: ActorRole,
     data: dict,
     target_rooms: Optional[list[str]] = None,
+    dispatch_id: Optional[UUID] = None,
     synced_from_offline: bool = False,
     original_timestamp: Optional[datetime] = None,
 ) -> bool:
@@ -299,6 +341,7 @@ async def publish_event(
         actor_role: Role of the actor
         data: Event-specific data payload
         target_rooms: Optional WebSocket rooms to target
+        dispatch_id: Optional related dispatch ID
         synced_from_offline: Whether this is an offline sync
         original_timestamp: Original timestamp if offline sync
 
@@ -321,6 +364,7 @@ async def publish_event(
         actor_id=actor_id,
         actor_role=actor_role,
         booking_id=booking_id,
+        dispatch_id=dispatch_id,
         synced_from_offline=synced_from_offline,
         original_timestamp=original_timestamp,
     )

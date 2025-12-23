@@ -48,9 +48,25 @@ class Settings(BaseSettings):
     SQS_WEBSOCKET_EVENTS_QUEUE_URL: str = ""
     SQS_EVENTS_DEAD_LETTER_QUEUE_URL: str = ""
 
+    # Role-Based SQS Queues for Guaranteed Delivery
+    SQS_CUSTOMER_EVENTS_QUEUE_URL: str = ""
+    SQS_CUSTOMER_EVENTS_DLQ_URL: str = ""
+    SQS_DRIVER_EVENTS_QUEUE_URL: str = ""
+    SQS_DRIVER_EVENTS_DLQ_URL: str = ""
+    SQS_ADMIN_EVENTS_QUEUE_URL: str = ""
+    SQS_ADMIN_EVENTS_DLQ_URL: str = ""
+
     # Event system settings
     EVENTS_ENABLED: bool = True
-    EVENTS_LOCAL_MODE: bool = True  # Use local Redis pub/sub instead of SNS/SQS in dev
+    EVENTS_LOCAL_MODE: bool = (
+        False  # Use SNS/SQS for production; set to True for local dev with Redis
+    )
+
+    # AWS SNS/SQS for Event Persistence
+    AWS_SNS_TOPIC_NAME: str = "hakim-booking-events"
+    AWS_SNS_REGION: str = "ap-south-1"
+    AWS_SQS_QUEUE_URL: str = ""
+    AWS_SQS_DLQ_URL: str = ""
 
     model_config = SettingsConfigDict(
         env_file=env_path,

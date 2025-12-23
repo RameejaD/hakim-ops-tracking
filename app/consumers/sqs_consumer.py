@@ -226,15 +226,23 @@ class SQSConsumer:
 
         metadata = event.get("metadata", {})
 
+        # Promote event_id for deduplication (required by send_event_with_deduplication)
+        event_id = metadata.get("event_id") or event.get("event_id")
         ws_message = {
             "type": "event",
             "event_type": metadata.get("event_type"),
             "data": event,
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event_id": event_id,
         }
 
         if target_rooms:
-            sent = await manager.send_to_rooms(target_rooms, ws_message)
+            sent = 0
+            # send with dedup per room to leverage global + per-connection dedup
+            for room in target_rooms:
+                sent += await manager.send_event_with_deduplication(
+                    room=room, event=ws_message
+                )
             logger.debug(
                 f"Broadcast event to {sent} connections via {len(target_rooms)} rooms"
             )
@@ -245,7 +253,9 @@ class SQSConsumer:
                 rooms = [
                     f"booking:{booking_id}:all",
                 ]
-                sent = await manager.send_to_rooms(rooms, ws_message)
+                sent = await manager.send_event_with_deduplication(
+                    room=rooms[0], event=ws_message
+                )
                 logger.debug(f"Broadcast event to {sent} connections (fallback)")
 
     async def _send_to_dlq(self, message: dict, error: str) -> None:

@@ -619,6 +619,17 @@ class WebSocketManager:
         )
         return sent_count
 
+    def has_connections(self, room: str) -> bool:
+        """
+        Check if a room currently has any active connections.
+
+        Args:
+            room: Room name
+        Returns:
+            True if at least one connection is in the room, otherwise False.
+        """
+        return bool(self._rooms.get(room))
+
     async def send_event_to_rooms_with_deduplication(
         self,
         rooms: list[str],
