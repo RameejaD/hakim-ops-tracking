@@ -194,7 +194,12 @@ class EventPublisher:
 
                 event_payload = {
                     "event_type": event.metadata.event_type,
-                    "event_data": event_data.get("data", {}),
+                    "event_data": {
+                        **event_data.get("data", {}),
+                        "event_id": str(
+                            event.metadata.event_id
+                        ),  # Include event_id for deduplication
+                    },
                     "target_rooms": target_rooms or [],
                     "booking_id": str(event.metadata.booking_id)
                     if event.metadata.booking_id
@@ -381,6 +386,34 @@ async def publish_event(
     return await publisher.publish(event, target_rooms)
 
 
+async def _get_driver_id_for_booking(booking_id: UUID) -> Optional[UUID]:
+    """
+    Get the driver's personnel ID for a booking by fetching the active dispatch.
+
+    Returns:
+        Personnel ID (UUID) if found, None otherwise
+    """
+    try:
+        import httpx
+        from app.core.config import settings
+
+        base_url = getattr(
+            settings,
+            "BOOKING_ENGAGEMENT_BASE_URL",
+            "http://localhost:8001/bookings/v1",
+        )
+
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"{base_url}/dispatches/booking/{booking_id}")
+            if response.status_code == 200:
+                dispatch = response.json()
+                driver_id = dispatch.get("driver_id")
+                return UUID(driver_id) if driver_id else None
+    except Exception as e:
+        logger.debug(f"Could not fetch driver_id for booking {booking_id}: {e}")
+    return None
+
+
 async def determine_target_rooms(
     booking_id: UUID,
     event_type: EventType,
@@ -398,6 +431,20 @@ async def determine_target_rooms(
         List of room names to target
     """
     rooms = []
+
+    # For driver events, try to get driver's personnel ID to send to their personal room
+    driver_id = None
+    driver_event_types = [
+        EventType.DRIVER_STEP_UPDATED,
+        EventType.DISPATCH_CREATED,
+        EventType.DISPATCH_ACCEPTED,
+        EventType.QUOTATION_APPROVED,
+        EventType.QUOTATION_REVISION_REQUESTED,
+        EventType.APPROVAL_PRICE_RESPONSE,
+        EventType.APPROVAL_RESPONSE,
+    ]
+    if event_type in driver_event_types:
+        driver_id = await _get_driver_id_for_booking(booking_id)
 
     # Per-booking rooms based on event types
     # Events that go to all parties (customer + driver)
@@ -419,6 +466,8 @@ async def determine_target_rooms(
     elif event_type == EventType.DRIVER_STEP_UPDATED:
         rooms.append(f"booking:{booking_id}:customer")
         rooms.append(f"booking:{booking_id}:driver")
+        if driver_id:
+            rooms.append(f"driver:{driver_id}")  # Also send to driver's personal room
 
     # Events for customer only
     elif event_type in [
@@ -443,6 +492,8 @@ async def determine_target_rooms(
     ]:
         # Driver-specific events
         rooms.append(f"booking:{booking_id}:driver")
+        if driver_id:
+            rooms.append(f"driver:{driver_id}")  # Also send to driver's personal room
 
     # Admin-only events (exceptions, issues)
     elif event_type in [
@@ -473,9 +524,8 @@ async def determine_target_rooms(
         elif event_type.value.startswith("approval."):
             rooms.append("admin:dashboard:approvals")
         elif event_type.value.startswith("driver."):
-            # Driver events go to both dashboards
+            # Driver events go to bookings dashboard only (avoid duplicates)
             rooms.append("admin:dashboard:bookings")  # Admin monitors booking progress
-            rooms.append("admin:dashboard:drivers")  # Admin monitors driver activity
         elif event_type.value.startswith("payment."):
             rooms.append(
                 "admin:dashboard:bookings"

@@ -89,7 +89,8 @@ class RoleSQSConsumer:
             response = await sqs_client.receive_message(
                 QueueUrl=self.queue_url,
                 MaxNumberOfMessages=10,  # Process up to 10 messages at a time
-                WaitTimeSeconds=20,  # Long polling (reduces empty responses)
+                WaitTimeSeconds=2,  # Short polling for faster reconnection delivery
+                VisibilityTimeout=2,  # Fast retry if no connections (vs 30s default)
                 MessageAttributeNames=["All"],
                 AttributeNames=["All"],
             )
@@ -146,17 +147,51 @@ class RoleSQSConsumer:
             event_data = event.get("event_data", {})
             target_rooms = event_data.get("target_rooms", [])
 
-            logger.debug(
-                f"[{self.role.upper()}] Processing event: {event_type} "
-                f"for rooms: {target_rooms}"
+            # DEBUG: Log event structure to understand the issue
+            logger.info(
+                f"[{self.role.upper()}] DEBUG - Event keys: {list(event.keys())}"
+            )
+            if "event_data" in event:
+                logger.info(
+                    f"[{self.role.upper()}] DEBUG - event_data keys: {list(event_data.keys())}"
+                )
+                logger.info(
+                    f"[{self.role.upper()}] DEBUG - target_rooms: {target_rooms}"
+                )
+
+            # Filter to only rooms for this consumer's role
+            # Room formats: "booking:xxx:customer", "admin:dashboard:xxx", "driver:xxx", "customer:xxx"
+            role_specific_rooms = []
+            for room in target_rooms:
+                if self.role == "admin" and room.startswith("admin:"):
+                    role_specific_rooms.append(room)
+                elif self.role in ("customer", "driver"):
+                    # Match both patterns: "booking:xxx:role" and "role:xxx"
+                    if f":{self.role}" in room or room.startswith(f"{self.role}:"):
+                        role_specific_rooms.append(room)
+
+            logger.info(
+                f"[{self.role.upper()}] DEBUG - Processing event: {event_type} "
+                f"for rooms: {role_specific_rooms} (filtered from {len(target_rooms)} total)"
             )
 
             # Attempt WebSocket delivery
-            ws_delivered = await self._try_websocket_delivery(event, target_rooms)
+            logger.info(
+                f"[{self.role.upper()}] DEBUG - Attempting WebSocket delivery to rooms: {role_specific_rooms}"
+            )
+            ws_delivered = await self._try_websocket_delivery(
+                event, role_specific_rooms
+            )
+            logger.info(
+                f"[{self.role.upper()}] DEBUG - WebSocket delivery result: {ws_delivered}"
+            )
 
             # Update delivery status in event_log
             await self._update_delivery_status(
-                event_id=event.get("event_data", {}).get("event_id"),
+                event_id=event.get("event_data", {})
+                .get("event", {})
+                .get("metadata", {})
+                .get("event_id"),
                 ws_delivered=ws_delivered,
                 role=self.role,
             )
@@ -206,27 +241,39 @@ class RoleSQSConsumer:
         delivered = False
 
         # Ensure event has event_id at top-level for deduplication
-        event_id = event.get("event_data", {}).get("event_id") or event.get("event_id")
+        # Check multiple possible paths for event_id
+        event_id = (
+            event.get("event_data", {})
+            .get("event", {})
+            .get("metadata", {})
+            .get("event_id")  # From event persister (nested)
+            or event.get("event_data", {}).get("event_id")  # From direct publish
+            or event.get("event", {})
+            .get("metadata", {})
+            .get("event_id")  # Alternative path
+            or event.get("event_id")  # Top-level
+        )
         if event_id:
             event = {**event, "event_id": event_id}
 
         for room in target_rooms:
             try:
+                logger.info(f"[{self.role.upper()}] DEBUG - Sending to room: {room}")
                 sent_count = await self.ws_manager.send_event_with_deduplication(
                     room, event
                 )
                 if sent_count > 0:
                     delivered = True
-                    logger.debug(
-                        f"[{self.role.upper()}] Delivered to room: {room} (sent={sent_count})"
+                    logger.info(
+                        f"[{self.role.upper()}] ✅ Delivered to room: {room} (sent={sent_count})"
                     )
                 else:
-                    logger.debug(
-                        f"[{self.role.upper()}] No active connections in room: {room}"
+                    logger.info(
+                        f"[{self.role.upper()}] ⚠️ No active connections in room: {room}"
                     )
             except Exception as e:
                 logger.error(
-                    f"[{self.role.upper()}] Error delivering to room {room}: {e}"
+                    f"[{self.role.upper()}] ❌ Error delivering to room {room}: {e}"
                 )
 
         return delivered

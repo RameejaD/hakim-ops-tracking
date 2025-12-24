@@ -184,7 +184,9 @@ class WebSocketManager:
         self._rooms[room].add(connection_id)
         conn_info.rooms.add(room)
 
-        logger.debug(f"Connection {connection_id} joined room {room}")
+        logger.info(
+            f"🔗 Connection {connection_id} joined room '{room}' - Total rooms now: {len(self._rooms)}, Total connections in this room: {len(self._rooms[room])}, manager_id={id(self)}"
+        )
 
     async def leave_room(self, connection_id: str, room: str) -> bool:
         """
@@ -510,8 +512,7 @@ class WebSocketManager:
                 logger.debug(f"Event {event_id} already sent globally (found in Redis)")
                 return True
 
-            # Mark as sent with 1 hour TTL
-            await redis_client.setex(redis_key, 3600, "1")
+            # Don't mark as sent yet - only mark after successful delivery
             return False
 
         except Exception as e:
@@ -583,16 +584,24 @@ class WebSocketManager:
 
         event_id_str = str(event_id)
 
+        logger.info(
+            f"🔍 Checking event deduplication: event_id={event_id_str}, room={room}, manager_id={id(self)}"
+        )
+
         # Global deduplication check (Redis)
         if await self._is_event_already_sent_globally(event_id_str):
             logger.info(
-                f"Skipping duplicate event {event_id_str} (already sent globally)"
+                f"⚠️ Skipping duplicate event {event_id_str} (already sent globally)"
             )
             return 0
 
         # Send to connections in room with connection-level deduplication
         exclude_connections = exclude_connections or set()
         connection_ids = self._rooms.get(room, set()).copy()
+
+        logger.info(
+            f"🔍 send_event_with_deduplication: room={room}, event_id={event_id_str}, connections_in_room={len(connection_ids)}, all_rooms={list(self._rooms.keys())}"
+        )
 
         sent_count = 0
         failed_connections = []
@@ -617,6 +626,18 @@ class WebSocketManager:
         logger.debug(
             f"Broadcast event {event_id_str} to room {room}: sent={sent_count}, failed={len(failed_connections)}"
         )
+
+        # Mark as sent globally only if successfully delivered to at least one connection
+        if sent_count > 0:
+            try:
+                redis_client = await self._get_redis_client()
+                if redis_client:
+                    redis_key = f"event:sent:{event_id_str}"
+                    await redis_client.setex(redis_key, 3600, "1")
+                    logger.debug(f"Marked event {event_id_str} as sent globally")
+            except Exception as e:
+                logger.warning(f"Failed to mark event as sent globally: {e}")
+
         return sent_count
 
     def has_connections(self, room: str) -> bool:
@@ -723,4 +744,7 @@ def get_websocket_manager() -> WebSocketManager:
     global _manager
     if _manager is None:
         _manager = WebSocketManager()
+        logger.info(f"🆕 Created NEW WebSocket manager instance: id={id(_manager)}")
+    else:
+        logger.debug(f"♻️ Returning existing WebSocket manager: id={id(_manager)}")
     return _manager

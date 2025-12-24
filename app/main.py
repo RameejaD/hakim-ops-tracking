@@ -25,12 +25,13 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info("Application starting up", version="0.1.0")
 
-    # Start Redis pub/sub listener for cross-instance WebSocket sync
-    try:
-        await start_redis_listener()
-        logger.info("Redis pub/sub listener started")
-    except Exception as e:
-        logger.warning(f"Failed to start Redis listener (WebSocket sync disabled): {e}")
+    # Start Redis pub/sub listener for local development only
+    if settings.EVENTS_LOCAL_MODE:
+        try:
+            await start_redis_listener()
+            logger.info("Redis pub/sub listener started (local mode)")
+        except Exception as e:
+            logger.warning(f"Failed to start Redis listener: {e}")
 
     # Start SQS consumer for event processing (production only)
     if not settings.EVENTS_LOCAL_MODE:
@@ -118,16 +119,18 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Error stopping role-based SQS consumers: {e}")
 
     # Stop SQS consumer
-    try:
-        await stop_sqs_consumer()
-    except Exception as e:
-        logger.warning(f"Error stopping SQS consumer: {e}")
+    if not settings.EVENTS_LOCAL_MODE:
+        try:
+            await stop_sqs_consumer()
+        except Exception as e:
+            logger.warning(f"Error stopping SQS consumer: {e}")
 
-    # Stop Redis pub/sub listener
-    try:
-        await stop_redis_listener()
-    except Exception as e:
-        logger.warning(f"Error stopping Redis listener: {e}")
+    # Stop Redis pub/sub listener (local mode only)
+    if settings.EVENTS_LOCAL_MODE:
+        try:
+            await stop_redis_listener()
+        except Exception as e:
+            logger.warning(f"Error stopping Redis listener: {e}")
 
 
 # OpenAPI tags for better documentation organization
