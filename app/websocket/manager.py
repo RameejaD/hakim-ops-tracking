@@ -487,29 +487,32 @@ class WebSocketManager:
                 )
         return self._redis_client
 
-    async def _is_event_already_sent_globally(self, event_id: str) -> bool:
+    async def _is_event_already_sent_to_room(self, event_id: str, room: str) -> bool:
         """
-        Check if an event has already been sent globally (across all instances).
+        Check if an event has already been sent to a specific room (across all instances).
         Uses Redis with TTL for cross-instance deduplication.
 
         Args:
             event_id: Unique event identifier
+            room: Room name
 
         Returns:
-            True if event was already sent, False otherwise
+            True if event was already sent to this room, False otherwise
         """
         try:
             redis_client = await self._get_redis_client()
             if redis_client is None:
-                # If Redis is unavailable, skip global dedup (fail open)
+                # If Redis is unavailable, skip dedup (fail open)
                 return False
 
-            redis_key = f"event:sent:{event_id}"
+            redis_key = f"event:sent:{event_id}:{room}"
 
             # Check if key exists
             exists = await redis_client.exists(redis_key)
             if exists:
-                logger.debug(f"Event {event_id} already sent globally (found in Redis)")
+                logger.debug(
+                    f"Event {event_id} already sent to room {room} (found in Redis)"
+                )
                 return True
 
             # Don't mark as sent yet - only mark after successful delivery
@@ -517,7 +520,7 @@ class WebSocketManager:
 
         except Exception as e:
             logger.warning(
-                f"Redis deduplication check failed for event {event_id}: {e}"
+                f"Redis deduplication check failed for event {event_id} in room {room}: {e}"
             )
             # Fail open - allow event if Redis check fails
             return False
@@ -588,10 +591,10 @@ class WebSocketManager:
             f"🔍 Checking event deduplication: event_id={event_id_str}, room={room}, manager_id={id(self)}"
         )
 
-        # Global deduplication check (Redis)
-        if await self._is_event_already_sent_globally(event_id_str):
+        # Per-room deduplication check (Redis)
+        if await self._is_event_already_sent_to_room(event_id_str, room):
             logger.info(
-                f"⚠️ Skipping duplicate event {event_id_str} (already sent globally)"
+                f"⚠️ Skipping duplicate event {event_id_str} (already sent to room {room})"
             )
             return 0
 
@@ -627,16 +630,16 @@ class WebSocketManager:
             f"Broadcast event {event_id_str} to room {room}: sent={sent_count}, failed={len(failed_connections)}"
         )
 
-        # Mark as sent globally only if successfully delivered to at least one connection
+        # Mark as sent to this room only if successfully delivered to at least one connection
         if sent_count > 0:
             try:
                 redis_client = await self._get_redis_client()
                 if redis_client:
-                    redis_key = f"event:sent:{event_id_str}"
+                    redis_key = f"event:sent:{event_id_str}:{room}"
                     await redis_client.setex(redis_key, 3600, "1")
-                    logger.debug(f"Marked event {event_id_str} as sent globally")
+                    logger.debug(f"Marked event {event_id_str} as sent to room {room}")
             except Exception as e:
-                logger.warning(f"Failed to mark event as sent globally: {e}")
+                logger.warning(f"Failed to mark event as sent to room {room}: {e}")
 
         return sent_count
 
@@ -682,14 +685,7 @@ class WebSocketManager:
 
         event_id_str = str(event_id)
 
-        # Global deduplication check (Redis)
-        if await self._is_event_already_sent_globally(event_id_str):
-            logger.info(
-                f"Skipping duplicate event {event_id_str} (already sent globally)"
-            )
-            return 0
-
-        # Collect all unique connection IDs across rooms
+        # Collect all unique connection IDs across rooms (no global dedup needed - handled per-connection)
         exclude_connections = exclude_connections or set()
         all_connection_ids: set[str] = set()
         for room in rooms:
