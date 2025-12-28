@@ -283,6 +283,85 @@ async def driver_websocket(
         await manager.disconnect(conn_info.connection_id)
 
 
+@router.websocket("/ws/service-center/{service_center_id}")
+async def service_center_websocket(
+    websocket: WebSocket,
+    service_center_id: UUID,
+    token: Optional[str] = Query(None),
+):
+    """
+    WebSocket endpoint for service center admin dashboard.
+
+    Service center admins connect here to receive real-time updates for:
+    - New booking requests (pending approval)
+    - Customer status updates (driving, arrived)
+    - Body check photo submissions
+    - Quotation approvals
+    - Workflow progress updates
+    - Booking completions
+
+    Query Parameters:
+        token: JWT authentication token
+
+    Path Parameters:
+        service_center_id: The service center ID
+    """
+    # Authenticate
+    token_payload = await authenticate_websocket(websocket, token)
+
+    user_id = UUID(token_payload.get("sub"))
+    user_role = get_user_role_from_token(token_payload)
+
+    logger.info(
+        f"Service Center WebSocket connection attempt: user_id={user_id}, service_center_id={service_center_id}, role={user_role}"
+    )
+
+    # Only service center staff can access
+    if user_role not in [
+        "service_center_admin",
+        "service_center_manager",
+        "super_admin",
+    ]:
+        logger.warning(
+            f"Service Center WebSocket rejected: user_role={user_role} not in allowed roles"
+        )
+        await websocket.close(code=4003, reason="Service center access required")
+        raise WebSocketDisconnect(code=4003)
+
+    # Subscribe to service center room
+    initial_rooms = [
+        f"service_center:{service_center_id}",
+        "admin:dashboard:bookings",  # Also get general booking events
+    ]
+
+    logger.info(
+        f"🏢 Service Center WebSocket connecting: service_center_id={service_center_id}, rooms={initial_rooms}"
+    )
+
+    manager = get_websocket_manager()
+    conn_info = await manager.connect(
+        websocket=websocket,
+        user_id=user_id,
+        user_role=user_role,
+        initial_rooms=initial_rooms,
+        metadata={"service_center_id": str(service_center_id)},
+    )
+
+    logger.info(
+        f"✅ Service Center WebSocket connected: connection_id={conn_info.connection_id}"
+    )
+
+    try:
+        while True:
+            data = await websocket.receive_json()
+            await manager.handle_message(conn_info.connection_id, data)
+    except WebSocketDisconnect:
+        await manager.disconnect(conn_info.connection_id)
+    except Exception as e:
+        logger.error(f"Service Center WebSocket error: {e}", exc_info=True)
+        await manager.disconnect(conn_info.connection_id)
+
+
 @router.get("/ws/stats")
 async def websocket_stats():
     """
