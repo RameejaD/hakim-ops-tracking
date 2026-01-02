@@ -362,6 +362,76 @@ async def service_center_websocket(
         await manager.disconnect(conn_info.connection_id)
 
 
+@router.websocket("/ws/company/{company_id}")
+async def company_websocket(
+    websocket: WebSocket,
+    company_id: UUID,
+    token: Optional[str] = Query(None),
+):
+    """
+    WebSocket endpoint for company (B2B) dashboard.
+
+    Companies connect here to receive real-time updates for all their bookings:
+    - Booking status changes
+    - Driver assignments and arrivals
+    - Body check photo submissions/approvals
+    - Inspection pricing approvals
+    - Service completion
+    - Payment status updates
+
+    Query Parameters:
+        token: JWT authentication token
+
+    Path Parameters:
+        company_id: The company ID
+
+    Example:
+        ws://localhost:8003/ops-tracking/v1/ws/company/{company_id}?token=JWT_TOKEN
+    """
+    # Authenticate
+    token_payload = await authenticate_websocket(websocket, token)
+
+    user_id = UUID(token_payload.get("sub"))
+    user_role = get_user_role_from_token(token_payload)
+
+    logger.info(
+        f"Company WebSocket connection attempt: user_id={user_id}, company_id={company_id}, role={user_role}"
+    )
+
+    # Subscribe to company-wide booking events room
+    # This room receives all events for bookings belonging to this company
+    initial_rooms = [
+        f"company:{company_id}:bookings",
+    ]
+
+    logger.info(
+        f"🏢 Company WebSocket connecting: company_id={company_id}, rooms={initial_rooms}"
+    )
+
+    manager = get_websocket_manager()
+    conn_info = await manager.connect(
+        websocket=websocket,
+        user_id=user_id,
+        user_role=user_role,
+        initial_rooms=initial_rooms,
+        metadata={"company_id": str(company_id)},
+    )
+
+    logger.info(
+        f"✅ Company WebSocket connected: connection_id={conn_info.connection_id}"
+    )
+
+    try:
+        while True:
+            data = await websocket.receive_json()
+            await manager.handle_message(conn_info.connection_id, data)
+    except WebSocketDisconnect:
+        await manager.disconnect(conn_info.connection_id)
+    except Exception as e:
+        logger.error(f"Company WebSocket error: {e}", exc_info=True)
+        await manager.disconnect(conn_info.connection_id)
+
+
 @router.get("/ws/stats")
 async def websocket_stats():
     """
