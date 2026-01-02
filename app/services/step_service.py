@@ -967,11 +967,21 @@ class StepService:
         next_step_name: Optional[str] = None,
     ) -> None:
         """Publish a driver.step_updated event."""
+        logger.info(
+            f"📢 Publishing step event: booking_id={step.booking_id}, step_name={step.step_name}, status={previous_status}→{step.status}"
+        )
+
+        # Fetch company_id from booking
+        company_id = await self._get_booking_company_id(step.booking_id)
+        logger.info(f"Company ID for step event: {company_id}")
+
         target_rooms = await determine_target_rooms(
             step.booking_id,
             EventType.DRIVER_STEP_UPDATED,
             include_admin=True,
+            company_id=company_id,
         )
+        logger.info(f"Target rooms for step event: {target_rooms}")
 
         await publish_event(
             event_type=EventType.DRIVER_STEP_UPDATED,
@@ -995,6 +1005,54 @@ class StepService:
             },
             target_rooms=target_rooms,
         )
+        logger.info("✅ Step event published successfully")
+
+    async def _get_booking_company_id(self, booking_id: UUID) -> Optional[UUID]:
+        """Fetch company_id from booking-engagement service."""
+        try:
+            import httpx
+            from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+
+            url = f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}/company-id"
+            logger.info(f"Fetching company_id for booking {booking_id} from {url}")
+
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(url)
+                logger.info(
+                    f"Company ID fetch response: status={response.status_code}, body={response.text}"
+                )
+
+                if response.status_code == 200:
+                    response_data = response.json()
+                    # Handle nested response structure {"data": {"company_id": "..."}}
+                    data = response_data.get("data", response_data)
+                    company_id_str = data.get("company_id")
+                    logger.info(
+                        f"Extracted company_id_str: {company_id_str} (type: {type(company_id_str)})"
+                    )
+
+                    if company_id_str and company_id_str != "None":
+                        company_id = UUID(company_id_str)
+                        logger.info(
+                            f"✅ Found company_id for booking {booking_id}: {company_id}"
+                        )
+                        return company_id
+                    else:
+                        logger.info(
+                            f"No company_id for booking {booking_id} (non-B2B booking)"
+                        )
+                        return None
+                else:
+                    logger.warning(
+                        f"Failed to fetch company_id: HTTP {response.status_code}"
+                    )
+                    return None
+        except Exception as e:
+            logger.error(
+                f"❌ Failed to fetch company_id for booking {booking_id}: {e}",
+                exc_info=True,
+            )
+            return None
 
 
 # Global service factory
