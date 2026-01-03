@@ -418,6 +418,7 @@ async def determine_target_rooms(
     booking_id: UUID,
     event_type: EventType,
     include_admin: bool = True,
+    company_id: Optional[UUID] = None,
 ) -> list[str]:
     """
     Determine target WebSocket rooms based on event type.
@@ -426,6 +427,7 @@ async def determine_target_rooms(
         booking_id: The booking ID
         event_type: Type of the event
         include_admin: Whether to include admin dashboard rooms
+        company_id: Optional company ID for B2B bookings
 
     Returns:
         List of room names to target
@@ -538,5 +540,9 @@ async def determine_target_rooms(
             rooms.append(
                 "admin:dashboard:bookings"
             )  # Service events to bookings dashboard
+
+    # Company room for B2B bookings
+    if company_id:
+        rooms.append(f"company:{company_id}:bookings")
 
     return rooms

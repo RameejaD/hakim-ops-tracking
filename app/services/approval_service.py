@@ -294,10 +294,14 @@ class ApprovalService:
         approval: ApprovalRequest,
     ) -> None:
         """Publish approval.price_requested event to customer."""
+        # Fetch company_id for B2B bookings
+        company_id = await self._get_booking_company_id(approval.booking_id)
+
         target_rooms = await determine_target_rooms(
             approval.booking_id,
             EventType.APPROVAL_PRICE_REQUESTED,
             include_admin=True,
+            company_id=company_id,
         )
 
         requested_data = approval.requested_data or {}
@@ -330,10 +334,14 @@ class ApprovalService:
         expired: bool = False,
     ) -> None:
         """Publish approval.price_response event to driver."""
+        # Fetch company_id for B2B bookings
+        company_id = await self._get_booking_company_id(approval.booking_id)
+
         target_rooms = await determine_target_rooms(
             approval.booking_id,
             EventType.APPROVAL_PRICE_RESPONSE,
             include_admin=True,
+            company_id=company_id,
         )
 
         response_data = approval.response_data or {}
@@ -364,6 +372,34 @@ class ApprovalService:
             },
             target_rooms=target_rooms,
         )
+
+    async def _get_booking_company_id(self, booking_id: UUID) -> Optional[UUID]:
+        """Fetch company_id from booking-engagement service."""
+        try:
+            import httpx
+            from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+
+            url = f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}/company-id"
+
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(url)
+
+                if response.status_code == 200:
+                    response_data = response.json()
+                    # Handle nested response structure {"data": {"company_id": "..."}}
+                    data = response_data.get("data", response_data)
+                    company_id_str = data.get("company_id")
+
+                    if company_id_str and company_id_str != "None":
+                        company_id = UUID(company_id_str)
+                        return company_id
+                    else:
+                        return None
+                else:
+                    return None
+        except Exception as e:
+            logger.warning(f"Failed to fetch company_id for booking {booking_id}: {e}")
+            return None
 
 
 # Global service factory
