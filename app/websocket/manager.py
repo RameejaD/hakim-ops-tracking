@@ -24,7 +24,7 @@ class ConnectionInfo:
     websocket: WebSocket
     user_id: UUID
     user_role: str  # customer, driver, technician, admin
-    connected_at: datetime = field(default_factory=datetime.utcnow)
+    connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     rooms: set[str] = field(default_factory=set)
     metadata: dict = field(default_factory=dict)
 

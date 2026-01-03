@@ -9,7 +9,6 @@ from app.core.middleware import LoggingMiddleware, StandardResponseMiddleware
 from app.api.router import router as api_router
 from app.core.config import settings
 from app.websocket import websocket_router, start_redis_listener, stop_redis_listener
-from app.consumers import start_sqs_consumer, stop_sqs_consumer
 from app.services.approval_timeout_service import get_approval_timeout_service
 
 
@@ -33,15 +32,8 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Failed to start Redis listener: {e}")
 
-    # Start SQS consumer for event processing (production only)
-    if not settings.EVENTS_LOCAL_MODE:
-        try:
-            await start_sqs_consumer()
-            logger.info("SQS consumer started")
-        except Exception as e:
-            logger.warning(f"Failed to start SQS consumer: {e}")
-
     # Start role-based SQS consumers for guaranteed delivery (production only)
+    # NOTE: Main SQS consumer (hakim-events-main) has been removed in favor of role-based consumers
     if not settings.EVENTS_LOCAL_MODE:
         try:
             from app.consumers.role_sqs_consumer import start_role_consumers
@@ -117,13 +109,6 @@ async def lifespan(app: FastAPI):
         await stop_role_consumers()
     except Exception as e:
         logger.warning(f"Error stopping role-based SQS consumers: {e}")
-
-    # Stop SQS consumer
-    if not settings.EVENTS_LOCAL_MODE:
-        try:
-            await stop_sqs_consumer()
-        except Exception as e:
-            logger.warning(f"Error stopping SQS consumer: {e}")
 
     # Stop Redis pub/sub listener (local mode only)
     if settings.EVENTS_LOCAL_MODE:

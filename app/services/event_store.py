@@ -80,7 +80,7 @@ class EventStoreService:
                 actor_role=actor_role,
                 deduplication_id=dedup_id,
                 expires_at=expires_at,
-                service_source="booking-engagement",
+                service_source="ops-tracking",
                 delivered_to_websocket=[],  # Will be updated after WebSocket delivery
                 delivered_to_sqs=[],  # Will be updated after SQS delivery
             )

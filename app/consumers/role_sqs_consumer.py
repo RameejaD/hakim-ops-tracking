@@ -104,9 +104,12 @@ class RoleSQSConsumer:
                 f"[{self.role.upper()}] Received {len(messages)} messages from queue"
             )
 
-            # Process messages concurrently
-            tasks = [self._process_message(sqs_client, msg) for msg in messages]
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # Sort messages by timestamp to maintain event order
+            sorted_messages = await self._sort_messages_by_timestamp(messages)
+
+            # Process messages sequentially to maintain order
+            for msg in sorted_messages:
+                await self._process_message(sqs_client, msg)
 
         except ClientError as e:
             logger.error(f"[{self.role.upper()}] SQS receive error: {e}")
@@ -115,6 +118,68 @@ class RoleSQSConsumer:
                 f"[{self.role.upper()}] Unexpected error polling: {e}",
                 exc_info=True,
             )
+
+    async def _sort_messages_by_timestamp(
+        self, messages: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """
+        Sort messages by event timestamp to maintain chronological order.
+
+        Args:
+            messages: List of SQS messages
+
+        Returns:
+            Sorted list of messages (oldest first)
+        """
+        messages_with_timestamps = []
+
+        for msg in messages:
+            try:
+                # Parse SNS wrapper
+                body = json.loads(msg["Body"])
+                if "Message" in body:
+                    event = json.loads(body["Message"])
+                else:
+                    event = body
+
+                # Extract timestamp from nested event structure
+                # Event structure: {"event_type": "...", "event_data": {"event": {"metadata": {"timestamp": "..."}}}}
+                timestamp = None
+
+                # Try multiple paths to find timestamp
+                if "timestamp" in event:
+                    timestamp = event["timestamp"]
+                elif "event_data" in event and "event" in event["event_data"]:
+                    timestamp = event["event_data"]["event"]["metadata"].get(
+                        "timestamp"
+                    )
+
+                logger.debug(
+                    f"[{self.role.upper()}] Extracted timestamp: {timestamp} for event {event.get('event_type')}"
+                )
+
+                if timestamp:
+                    messages_with_timestamps.append((timestamp, msg))
+                else:
+                    # If no timestamp, use SQS message timestamp as fallback
+                    logger.warning(
+                        f"[{self.role.upper()}] No timestamp found, using SQS timestamp"
+                    )
+                    messages_with_timestamps.append(
+                        (msg.get("Attributes", {}).get("SentTimestamp", "0"), msg)
+                    )
+            except Exception as e:
+                logger.warning(
+                    f"[{self.role.upper()}] Failed to extract timestamp from message: {e}"
+                )
+                # Add to end if parsing fails
+                messages_with_timestamps.append(("9999-12-31T23:59:59Z", msg))
+
+        # Sort by timestamp (oldest first)
+        messages_with_timestamps.sort(key=lambda x: x[0])
+
+        # Return sorted messages
+        return [msg for _, msg in messages_with_timestamps]
 
     async def _process_message(self, sqs_client, message: Dict[str, Any]):
         """
@@ -160,12 +225,12 @@ class RoleSQSConsumer:
                 )
 
             # Filter to only rooms for this consumer's role
-            # Room formats: "booking:xxx:customer", "admin:dashboard:xxx", "driver:xxx", "customer:xxx"
+            # Room formats: "booking:xxx:customer", "admin:dashboard:xxx", "driver:xxx", "customer:xxx", "service_center:xxx", "company:xxx"
             role_specific_rooms = []
             for room in target_rooms:
                 if self.role == "admin" and room.startswith("admin:"):
                     role_specific_rooms.append(room)
-                elif self.role in ("customer", "driver"):
+                elif self.role in ("customer", "driver", "service_center", "company"):
                     # Match both patterns: "booking:xxx:role" and "role:xxx"
                     if f":{self.role}" in room or room.startswith(f"{self.role}:"):
                         role_specific_rooms.append(room)
@@ -196,15 +261,20 @@ class RoleSQSConsumer:
                 role=self.role,
             )
 
-            # Only delete if delivered to at least one connection; otherwise leave for retry/replay
+            # Only delete if successfully delivered to at least one WebSocket connection
+            # If not delivered (no active connections), leave message in queue for retry
+            # This ensures reconnecting users receive the event automatically
             if ws_delivered:
                 await sqs_client.delete_message(
                     QueueUrl=self.queue_url, ReceiptHandle=receipt_handle
                 )
-
-            logger.debug(
-                f"[{self.role.upper()}] Processed and deleted message {message_id}"
-            )
+                logger.debug(
+                    f"[{self.role.upper()}] ✅ Delivered and deleted message {message_id}"
+                )
+            else:
+                logger.info(
+                    f"[{self.role.upper()}] ⚠️ No connections - keeping message {message_id} for retry (VisibilityTimeout={2}s)"
+                )
 
         except json.JSONDecodeError as e:
             logger.error(
@@ -351,6 +421,16 @@ async def start_role_consumers():
             "role": "admin",
             "queue_url": settings.SQS_ADMIN_EVENTS_QUEUE_URL,
             "dlq_url": settings.SQS_ADMIN_EVENTS_DLQ_URL,
+        },
+        {
+            "role": "service_center",
+            "queue_url": settings.SQS_SERVICE_CENTER_EVENTS_QUEUE_URL,
+            "dlq_url": settings.SQS_SERVICE_CENTER_EVENTS_DLQ_URL,
+        },
+        {
+            "role": "company",
+            "queue_url": settings.SQS_COMPANY_EVENTS_QUEUE_URL,
+            "dlq_url": settings.SQS_COMPANY_EVENTS_DLQ_URL,
         },
     ]
 

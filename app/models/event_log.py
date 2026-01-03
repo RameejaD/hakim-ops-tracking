@@ -2,7 +2,7 @@
 Event Log model for persistent event storage.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, Index
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -100,7 +100,7 @@ class EventLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=datetime.utcnow,
+        default=datetime.now(timezone.utc),
         index=True,
         comment="When event was created",
     )

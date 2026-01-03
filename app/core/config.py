@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     SQS_DRIVER_EVENTS_DLQ_URL: str = ""
     SQS_ADMIN_EVENTS_QUEUE_URL: str = ""
     SQS_ADMIN_EVENTS_DLQ_URL: str = ""
+    SQS_SERVICE_CENTER_EVENTS_QUEUE_URL: str = ""
+    SQS_SERVICE_CENTER_EVENTS_DLQ_URL: str = ""
+    SQS_COMPANY_EVENTS_QUEUE_URL: str = ""
+    SQS_COMPANY_EVENTS_DLQ_URL: str = ""
 
     # Event system settings
     EVENTS_ENABLED: bool = True

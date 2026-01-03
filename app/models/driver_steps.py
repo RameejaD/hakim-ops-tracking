@@ -2,7 +2,7 @@
 Driver step tracking model for service workflow management.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, Index, Integer, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -351,14 +351,14 @@ class DriverStep(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=datetime.utcnow,
+        default=datetime.now(timezone.utc),
         comment="Record creation timestamp",
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=datetime.now(timezone.utc),
+        onupdate=datetime.now(timezone.utc),
         comment="Last update timestamp",
     )
 

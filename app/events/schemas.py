@@ -2,7 +2,7 @@
 Pydantic schemas for all real-time event types.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Optional, List
@@ -82,7 +82,8 @@ class EventMetadata(BaseModel):
     event_id: UUID = Field(..., description="Unique event identifier")
     event_type: EventType = Field(..., description="Type of the event")
     timestamp: datetime = Field(
-        default_factory=datetime.utcnow, description="When the event occurred"
+        default_factory=datetime.now(timezone.utc),
+        description="When the event occurred",
     )
     actor_id: UUID = Field(..., description="User who triggered the event")
     actor_role: ActorRole = Field(..., description="Role of the actor")

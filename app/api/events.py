@@ -315,6 +315,12 @@ async def get_missed_events(
         user_role = "driver"
     elif "admin" in realm_roles:
         user_role = "admin"
+    elif (
+        "service_center_admin" in realm_roles or "service_center_manager" in realm_roles
+    ):
+        user_role = "service_center"
+    elif "company_admin" in realm_roles or "company_manager" in realm_roles:
+        user_role = "company"
     else:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -352,6 +358,11 @@ async def get_missed_events(
                 (user_role == "customer" and ":customer" in room_lower)
                 or (user_role == "driver" and ":driver" in room_lower)
                 or (user_role == "admin" and room_lower.startswith("admin:"))
+                or (
+                    user_role == "service_center"
+                    and room_lower.startswith("service_center:")
+                )
+                or (user_role == "company" and room_lower.startswith("company:"))
                 or ":all" in room_lower  # Events for all roles
             ):
                 is_relevant = True

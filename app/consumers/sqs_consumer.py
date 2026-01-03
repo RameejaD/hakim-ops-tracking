@@ -1,6 +1,9 @@
 """
 SQS consumer for processing events and broadcasting via WebSocket.
 
+⚠️ DEPRECATED: This consumer is no longer used. Use role-based consumers instead.
+See: app/consumers/role_sqs_consumer.py
+
 In production, events flow:
 1. Services publish to SNS topics
 2. SNS fans out to SQS queues

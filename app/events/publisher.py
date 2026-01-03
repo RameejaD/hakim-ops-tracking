@@ -543,6 +543,17 @@ async def determine_target_rooms(
 
     # Company room for B2B bookings
     if company_id:
-        rooms.append(f"company:{company_id}:bookings")
+        company_room = f"company:{company_id}:bookings"
+        rooms.append(company_room)
+        logger.info(
+            f"✅ Added company room to target_rooms: {company_room} (event_type={event_type.value}, booking_id={booking_id})"
+        )
+    else:
+        logger.debug(
+            f"No company_id provided, skipping company room (event_type={event_type.value}, booking_id={booking_id})"
+        )
 
+    logger.info(
+        f"Final target_rooms for {event_type.value}: {rooms} (company_id={company_id})"
+    )
     return rooms
