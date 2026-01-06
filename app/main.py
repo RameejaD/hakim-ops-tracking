@@ -43,6 +43,25 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Failed to start role-based SQS consumers: {e}")
 
+    # Start driver reconnection consumer (production only)
+    if not settings.EVENTS_LOCAL_MODE:
+        try:
+            from app.consumers.driver_reconnect_consumer import (
+                start_driver_reconnect_consumer,
+            )
+
+            await start_driver_reconnect_consumer()
+            logger.info("Driver reconnection consumer started")
+
+            # Start DLQ handler if DLQ URL is configured
+            if settings.SQS_DRIVER_EVENTS_DLQ_URL:
+                from app.consumers.dlq_handler import start_dlq_handler
+
+                await start_dlq_handler(settings.SQS_DRIVER_EVENTS_DLQ_URL)
+                logger.info("DLQ handler started")
+        except Exception as e:
+            logger.warning(f"Failed to start driver reconnection consumer: {e}")
+
     # Start approval timeout service
     try:
         timeout_service = get_approval_timeout_service()
@@ -101,6 +120,18 @@ async def lifespan(app: FastAPI):
         await timeout_service.stop()
     except Exception as e:
         logger.warning(f"Error stopping approval timeout service: {e}")
+
+    # Stop driver reconnection consumer and DLQ handler
+    try:
+        from app.consumers.driver_reconnect_consumer import (
+            stop_driver_reconnect_consumer,
+        )
+        from app.consumers.dlq_handler import stop_dlq_handler
+
+        await stop_driver_reconnect_consumer()
+        await stop_dlq_handler()
+    except Exception as e:
+        logger.warning(f"Error stopping driver reconnection consumer: {e}")
 
     # Stop role-based SQS consumers
     try:

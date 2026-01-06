@@ -126,6 +126,23 @@ class WebSocketManager:
             },
         )
 
+        # Trigger immediate SQS poll for fast reconnection delivery
+        # This ensures events queued while user was offline are delivered immediately
+        # Bypasses VisibilityTimeout cycle for instant delivery
+        try:
+            from app.consumers.role_sqs_consumer import trigger_immediate_poll_for_role
+
+            # Trigger in background to not block connection
+            asyncio.create_task(trigger_immediate_poll_for_role(user_role))
+            logger.info(
+                f"⚡ Triggered immediate SQS poll for role={user_role} (user_id={user_id}) to deliver pending events"
+            )
+        except Exception as e:
+            logger.warning(
+                f"Failed to trigger immediate SQS poll for role={user_role}: {e}",
+                exc_info=True,
+            )
+
         return conn_info
 
     async def disconnect(self, connection_id: str) -> None:
@@ -154,6 +171,27 @@ class WebSocketManager:
 
             # Remove connection
             del self._connections[connection_id]
+
+            # NEW: If driver disconnects, publish reconnection event
+            if conn_info.user_role == "driver":
+                try:
+                    from app.events.driver_reconnect import (
+                        publish_driver_reconnect_event,
+                    )
+
+                    # Publish in background to not block disconnect
+                    asyncio.create_task(
+                        publish_driver_reconnect_event(
+                            driver_id=conn_info.user_id, reason="socket_disconnect"
+                        )
+                    )
+                    logger.info(
+                        f"Published driver reconnection event for driver {conn_info.user_id}"
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to publish driver reconnect event: {e}", exc_info=True
+                    )
 
         logger.info(f"WebSocket disconnected: connection_id={connection_id}")
 

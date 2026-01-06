@@ -100,7 +100,7 @@ class ApprovalRequest(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=datetime.now(timezone.utc),
+        default=lambda: datetime.now(timezone.utc),
         comment="Request creation timestamp",
     )
     responded_at: Mapped[datetime | None] = mapped_column(

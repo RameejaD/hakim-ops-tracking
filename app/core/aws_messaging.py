@@ -549,12 +549,14 @@ def extract_roles_from_rooms(target_rooms: List[str]) -> List[str]:
     - driver:{id} → role=driver
     - customer:{id} → role=customer
     - admin:dashboard:* → role=admin
+    - company:{id}:bookings → role=company
+    - service_center:{id} → role=service_center
 
     Args:
         target_rooms: List of WebSocket room names
 
     Returns:
-        List of roles (customer, driver, admin, all)
+        List of roles (customer, driver, admin, company, service_center, all)
     """
     roles = set()
 
@@ -570,6 +572,10 @@ def extract_roles_from_rooms(target_rooms: List[str]) -> List[str]:
             roles.add("all")
         if room_lower.startswith("admin:"):
             roles.add("admin")
+        if room_lower.startswith("company:"):
+            roles.add("company")
+        if room_lower.startswith("service_center:"):
+            roles.add("service_center")
 
     # If no specific roles found, mark as 'all' for broadcast
     if not roles:

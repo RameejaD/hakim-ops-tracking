@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
-
+import asyncio
 from sqlalchemy import select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -210,6 +210,10 @@ class StepService:
 
         # Publish step updated event for the first action step
         if first_action_step:
+            # Fetch company_id from booking
+            company_id = await self._get_booking_company_id(booking_id)
+            logger.info(f"Company ID for drive step event: {company_id}")
+
             await publish_event(
                 event_type=EventType.DRIVER_STEP_UPDATED,
                 booking_id=booking_id,
@@ -226,6 +230,7 @@ class StepService:
                     booking_id=booking_id,
                     event_type=EventType.DRIVER_STEP_UPDATED,
                     include_admin=True,
+                    company_id=company_id,
                 ),
             )
 
@@ -599,6 +604,10 @@ class StepService:
                 )
             else:
                 try:
+                    # Add a small delay before auto-starting next step to ensure
+                    # the completion event is fully processed and delivered
+                    await asyncio.sleep(0.2)
+
                     logger.info(
                         f"Auto-starting next step: {next_step.step_name} (order {next_step.step_order}) "
                         f"for booking {booking_id}"

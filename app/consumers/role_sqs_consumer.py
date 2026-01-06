@@ -52,17 +52,24 @@ class RoleSQSConsumer:
         self.running = False
         self.session = aioboto3.Session()
         self.ws_manager = get_websocket_manager()
+        self._sqs_client = None  # Will be set when consumer starts
         logger.info(f"Initialized {role} SQS consumer for queue: {queue_url}")
 
     async def start(self):
         """Start consuming messages from the queue."""
         self.running = True
-        logger.info(f"[{self.role.upper()}] Starting SQS consumer...")
+        logger.info(
+            f"[{self.role.upper()}] 🚀 Starting SQS consumer for queue: {self.queue_url}"
+        )
 
         async with self.session.client(
             "sqs",
             region_name=settings.AWS_SNS_REGION,
         ) as sqs_client:
+            self._sqs_client = sqs_client  # Store for immediate poll
+            logger.info(
+                f"[{self.role.upper()}] Consumer loop started, beginning polling..."
+            )
             while self.running:
                 try:
                     await self._poll_messages(sqs_client)
@@ -72,6 +79,8 @@ class RoleSQSConsumer:
                         exc_info=True,
                     )
                     await asyncio.sleep(5)  # Back off on errors
+            logger.info(f"[{self.role.upper()}] Consumer loop stopped")
+            self._sqs_client = None  # Clear when stopped
 
     async def stop(self):
         """Stop consuming messages."""
@@ -90,7 +99,7 @@ class RoleSQSConsumer:
                 QueueUrl=self.queue_url,
                 MaxNumberOfMessages=10,  # Process up to 10 messages at a time
                 WaitTimeSeconds=2,  # Short polling for faster reconnection delivery
-                VisibilityTimeout=2,  # Fast retry if no connections (vs 30s default)
+                VisibilityTimeout=346,  # ~6 minutes - allows 4 days retention with maxReceiveCount=1000 (AWS max)
                 MessageAttributeNames=["All"],
                 AttributeNames=["All"],
             )
@@ -98,10 +107,18 @@ class RoleSQSConsumer:
             messages = response.get("Messages", [])
 
             if not messages:
+                # Log periodically (every 10th poll) to avoid spam but show activity
+                if not hasattr(self, "_poll_count"):
+                    self._poll_count = 0
+                self._poll_count = (self._poll_count or 0) + 1
+                if self._poll_count % 10 == 0:
+                    logger.debug(
+                        f"[{self.role.upper()}] No messages in queue (polling continues... poll #{self._poll_count})"
+                    )
                 return  # No messages, long poll will retry
 
             logger.info(
-                f"[{self.role.upper()}] Received {len(messages)} messages from queue"
+                f"[{self.role.upper()}] 📨 Received {len(messages)} messages from queue {self.queue_url}"
             )
 
             # Sort messages by timestamp to maintain event order
@@ -143,13 +160,20 @@ class RoleSQSConsumer:
                     event = body
 
                 # Extract timestamp from nested event structure
-                # Event structure: {"event_type": "...", "event_data": {"event": {"metadata": {"timestamp": "..."}}}}
+                # Event structure can be:
+                # 1. {"event": {"metadata": {"timestamp": "..."}}, ...} (from SNS)
+                # 2. {"timestamp": "...", "event_data": {...}} (legacy)
                 timestamp = None
 
                 # Try multiple paths to find timestamp
-                if "timestamp" in event:
+                if "event" in event and "metadata" in event["event"]:
+                    # New structure: event.metadata.timestamp
+                    timestamp = event["event"]["metadata"].get("timestamp")
+                elif "timestamp" in event:
+                    # Direct timestamp field
                     timestamp = event["timestamp"]
                 elif "event_data" in event and "event" in event["event_data"]:
+                    # Legacy structure: event_data.event.metadata.timestamp
                     timestamp = event["event_data"]["event"]["metadata"].get(
                         "timestamp"
                     )
@@ -198,6 +222,8 @@ class RoleSQSConsumer:
         receipt_handle = message["ReceiptHandle"]
         message_id = message["MessageId"]
 
+        logger.debug(f"[{self.role.upper()}] 🔄 Processing message {message_id[:8]}...")
+
         try:
             # Parse message body (SNS wraps messages)
             body = json.loads(message["Body"])
@@ -210,7 +236,17 @@ class RoleSQSConsumer:
 
             event_type = event.get("event_type")
             event_data = event.get("event_data", {})
-            target_rooms = event_data.get("target_rooms", [])
+
+            # Try multiple paths to get target_rooms (handle different event structures)
+            target_rooms = (
+                event_data.get(
+                    "target_rooms", []
+                )  # From event_data (ops-tracking structure)
+                or event.get(
+                    "target_rooms", []
+                )  # From top level (booking-engagement structure)
+                or []
+            )
 
             # DEBUG: Log event structure to understand the issue
             logger.info(
@@ -220,9 +256,15 @@ class RoleSQSConsumer:
                 logger.info(
                     f"[{self.role.upper()}] DEBUG - event_data keys: {list(event_data.keys())}"
                 )
-                logger.info(
-                    f"[{self.role.upper()}] DEBUG - target_rooms: {target_rooms}"
-                )
+            logger.info(
+                f"[{self.role.upper()}] DEBUG - target_rooms (from event_data): {event_data.get('target_rooms', [])}"
+            )
+            logger.info(
+                f"[{self.role.upper()}] DEBUG - target_rooms (from event top-level): {event.get('target_rooms', [])}"
+            )
+            logger.info(
+                f"[{self.role.upper()}] DEBUG - Final target_rooms used: {target_rooms}"
+            )
 
             # Filter to only rooms for this consumer's role
             # Room formats: "booking:xxx:customer", "admin:dashboard:xxx", "driver:xxx", "customer:xxx", "service_center:xxx", "company:xxx"
@@ -230,15 +272,49 @@ class RoleSQSConsumer:
             for room in target_rooms:
                 if self.role == "admin" and room.startswith("admin:"):
                     role_specific_rooms.append(room)
-                elif self.role in ("customer", "driver", "service_center", "company"):
+                elif self.role in ("customer", "driver"):
                     # Match both patterns: "booking:xxx:role" and "role:xxx"
+                    # Also match "booking:xxx:all" for customer/driver individual booking subscriptions
+                    if (
+                        f":{self.role}" in room
+                        or room.startswith(f"{self.role}:")
+                        or ":all"
+                        in room  # booking:xxx:all for individual booking watchers
+                    ):
+                        role_specific_rooms.append(room)
+                elif self.role in ("service_center", "company"):
+                    # Service center and company subscribe to aggregated rooms (service_center:xxx, company:xxx:bookings)
+                    # They do NOT use individual booking rooms (booking:xxx:all)
                     if f":{self.role}" in room or room.startswith(f"{self.role}:"):
                         role_specific_rooms.append(room)
+                        match_reason = (
+                            f":{self.role} in room"
+                            if f":{self.role}" in room
+                            else f"room.startswith({self.role}:)"
+                        )
+                        logger.debug(
+                            f"[{self.role.upper()}] ✅ Matched room: {room} (matched via: {match_reason})"
+                        )
+                    else:
+                        logger.debug(
+                            f"[{self.role.upper()}] ❌ Filtered out room: {room} "
+                            f"(doesn't match {self.role} pattern)"
+                        )
 
             logger.info(
                 f"[{self.role.upper()}] DEBUG - Processing event: {event_type} "
                 f"for rooms: {role_specific_rooms} (filtered from {len(target_rooms)} total)"
             )
+
+            # Log when role_specific_rooms is empty (especially for company)
+            if not role_specific_rooms:
+                logger.warning(
+                    f"[{self.role.upper()}] ⚠️ No matching rooms found for event {event_type}! "
+                    f"Target rooms were: {target_rooms}. "
+                    f"This event will be skipped for {self.role} role."
+                )
+                # Skip processing if no matching rooms
+                return
 
             # Attempt WebSocket delivery
             logger.info(
@@ -252,18 +328,19 @@ class RoleSQSConsumer:
             )
 
             # Update delivery status in event_log
+            # NOTE: We do NOT mark rooms as delivered_to_websocket when delivering via SQS
+            # because multiple users might be in the same room and connect at different times.
+            # The delivered_to_websocket field is only used for direct WebSocket deliveries.
             await self._update_delivery_status(
                 event_id=event.get("event_data", {})
                 .get("event", {})
                 .get("metadata", {})
                 .get("event_id"),
-                ws_delivered=ws_delivered,
+                ws_delivered=False,  # Don't mark as delivered to avoid blocking other users
                 role=self.role,
             )
 
             # Only delete if successfully delivered to at least one WebSocket connection
-            # If not delivered (no active connections), leave message in queue for retry
-            # This ensures reconnecting users receive the event automatically
             if ws_delivered:
                 await sqs_client.delete_message(
                     QueueUrl=self.queue_url, ReceiptHandle=receipt_handle
@@ -272,9 +349,59 @@ class RoleSQSConsumer:
                     f"[{self.role.upper()}] ✅ Delivered and deleted message {message_id}"
                 )
             else:
-                logger.info(
-                    f"[{self.role.upper()}] ⚠️ No connections - keeping message {message_id} for retry (VisibilityTimeout={2}s)"
-                )
+                # Option B: Check if connections exist NOW before leaving in timeout
+                # This handles the case where user connects while message is being processed
+                # Add a small delay to catch connections that register just after processing starts
+                await asyncio.sleep(0.5)  # Give time for connections to register
+
+                has_connections_now = False
+                for room in role_specific_rooms:
+                    if self.ws_manager.has_connections(room):
+                        has_connections_now = True
+                        logger.info(
+                            f"[{self.role.upper()}] 🔍 Found connections in room {room} after delay"
+                        )
+                        break
+
+                if has_connections_now:
+                    # Connections exist now - try delivery again
+                    logger.info(
+                        f"[{self.role.upper()}] 🔄 Connections found after initial check - retrying delivery for {message_id}"
+                    )
+                    ws_delivered_retry = await self._try_websocket_delivery(
+                        event, role_specific_rooms
+                    )
+                    if ws_delivered_retry:
+                        await sqs_client.delete_message(
+                            QueueUrl=self.queue_url, ReceiptHandle=receipt_handle
+                        )
+                        logger.info(
+                            f"[{self.role.upper()}] ✅ Delivered on retry and deleted message {message_id}"
+                        )
+                        return  # Message delivered, exit early
+                    else:
+                        logger.info(
+                            f"[{self.role.upper()}] ⚠️ Retry delivery failed (connections may have disconnected)"
+                        )
+
+                # No connections - set VERY SHORT visibility timeout for immediate reconnection
+                # Use 2 seconds so messages become available almost immediately when user reconnects
+                # This allows immediate_poll to catch them within 1-3 seconds
+                try:
+                    await sqs_client.change_message_visibility(
+                        QueueUrl=self.queue_url,
+                        ReceiptHandle=receipt_handle,
+                        VisibilityTimeout=2,  # Very short timeout - becomes visible in 2 seconds
+                    )
+                    logger.info(
+                        f"[{self.role.upper()}] ⚠️ No connections - set short visibility timeout (2s) "
+                        f"for message {message_id} (will be available quickly for immediate poll)"
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"[{self.role.upper()}] Failed to set short visibility timeout: {e}. "
+                        f"Message will use default timeout."
+                    )
 
         except json.JSONDecodeError as e:
             logger.error(
@@ -368,25 +495,316 @@ class RoleSQSConsumer:
         try:
             # pyrefly: ignore [bad-context-manager]
             async with AsyncSessionLocal() as db:
+                # Get the event to find target_rooms
+                from sqlalchemy import select
+
+                result = await db.execute(
+                    select(EventLog).where(EventLog.event_id == UUID(event_id))
+                )
+                event_log = result.scalar_one_or_none()
+
+                if not event_log:
+                    logger.warning(
+                        f"[{self.role.upper()}] Event {event_id} not found in event_log"
+                    )
+                    return
+
                 # Update delivered_to_sqs list
+                current_sqs_delivered = event_log.delivered_to_sqs or []
+                if f"{role}:sqs" not in current_sqs_delivered:
+                    current_sqs_delivered.append(f"{role}:sqs")
+
+                # Update delivered_to_websocket if WebSocket delivery succeeded
+                current_ws_delivered = event_log.delivered_to_websocket or []
+                if ws_delivered:
+                    # Add role-specific rooms that were delivered
+                    target_rooms = event_log.target_rooms or []
+                    for room in target_rooms:
+                        # Only add rooms that match this role
+                        room_lower = room.lower()
+                        if (
+                            (role == "customer" and ":customer" in room_lower)
+                            or (role == "driver" and ":driver" in room_lower)
+                            or (role == "admin" and room_lower.startswith("admin:"))
+                            or (
+                                role == "service_center"
+                                and room_lower.startswith("service_center:")
+                            )
+                            or (role == "company" and room_lower.startswith("company:"))
+                            or ":all" in room_lower
+                        ):
+                            if room not in current_ws_delivered:
+                                current_ws_delivered.append(room)
+
+                # Update both fields
                 stmt = (
                     update(EventLog)
                     .where(EventLog.event_id == UUID(event_id))
                     .values(
-                        delivered_to_sqs=EventLog.delivered_to_sqs + [f"{role}:sqs"]
+                        delivered_to_sqs=current_sqs_delivered,
+                        delivered_to_websocket=current_ws_delivered,
                     )
                 )
                 await db.execute(stmt)
                 await db.commit()
 
                 logger.debug(
-                    f"[{self.role.upper()}] Updated delivery status for event {event_id}"
+                    f"[{self.role.upper()}] Updated delivery status for event {event_id}: "
+                    f"ws_delivered={ws_delivered}, delivered_rooms={current_ws_delivered}"
                 )
 
         except Exception as e:
             logger.error(
                 f"[{self.role.upper()}] Failed to update delivery status: {e}",
                 exc_info=True,
+            )
+
+    async def trigger_immediate_poll(self):
+        """
+        Trigger an immediate SQS poll to deliver pending messages.
+
+        This is called when a WebSocket connection is established to ensure
+        immediate delivery of events that were queued while the user was offline.
+
+        Strategy:
+        1. Check if connections exist for this role FIRST
+        2. Check queue attributes to see if messages exist (visible or in-flight)
+        3. If connections exist and messages exist, try to receive them
+        4. For in-flight messages: wait and retry (they're locked by regular consumer)
+        5. Process and deliver all received messages
+        """
+        if not self._sqs_client:
+            logger.warning(
+                f"[{self.role.upper()}] Cannot trigger immediate poll - SQS client not available"
+            )
+            return
+
+        try:
+            logger.info(
+                f"[{self.role.upper()}] 🔄 Triggering immediate poll for fast reconnection delivery"
+            )
+
+            # Step 1: Check if we have any active connections for this role
+            # This determines if we should even try to get messages
+            has_any_connections = False
+            if self.role == "company":
+                # For company, check all company rooms (we don't know specific company_id here)
+                # We'll check per-message later
+                has_any_connections = True  # Assume yes if company reconnected
+            elif self.role in ("customer", "driver"):
+                # Check if any user of this role has connections
+                # This is approximate - we'll verify per-message
+                has_any_connections = True  # Assume yes if user reconnected
+            elif self.role == "admin":
+                has_any_connections = any(
+                    self.ws_manager.has_connections(room)
+                    for room in [
+                        "admin:dashboard:bookings",
+                        "admin:dashboard:dispatches",
+                    ]
+                )
+            else:
+                has_any_connections = True  # Default: assume connections exist
+
+            if not has_any_connections:
+                logger.info(
+                    f"[{self.role.upper()}] No active connections found - skipping immediate poll"
+                )
+                return
+
+            # Step 2: Check queue attributes to see if messages exist
+            logger.info(
+                f"[{self.role.upper()}] Step 1: Checking queue attributes for messages..."
+            )
+
+            try:
+                queue_attrs = await self._sqs_client.get_queue_attributes(
+                    QueueUrl=self.queue_url,
+                    AttributeNames=[
+                        "ApproximateNumberOfMessages",
+                        "ApproximateNumberOfMessagesNotVisible",
+                    ],
+                )
+                visible_count = int(
+                    queue_attrs.get("Attributes", {}).get(
+                        "ApproximateNumberOfMessages", 0
+                    )
+                )
+                in_flight_count = int(
+                    queue_attrs.get("Attributes", {}).get(
+                        "ApproximateNumberOfMessagesNotVisible", 0
+                    )
+                )
+                total_count = visible_count + in_flight_count
+
+                logger.info(
+                    f"[{self.role.upper()}] Queue status: {visible_count} visible, {in_flight_count} in-flight "
+                    f"(locked by regular consumer), {total_count} total"
+                )
+
+                if total_count == 0:
+                    logger.info(
+                        f"[{self.role.upper()}] No messages in queue - nothing to deliver"
+                    )
+                    return
+            except Exception as e:
+                logger.warning(
+                    f"[{self.role.upper()}] Failed to get queue attributes: {e}",
+                    exc_info=True,
+                )
+                # Continue anyway - try to receive messages
+
+            # Step 3: Try to receive visible messages first
+            logger.info(
+                f"[{self.role.upper()}] Step 2: Attempting to receive visible messages..."
+            )
+
+            response = await self._sqs_client.receive_message(
+                QueueUrl=self.queue_url,
+                MaxNumberOfMessages=10,
+                WaitTimeSeconds=0,
+                VisibilityTimeout=346,
+                MessageAttributeNames=["All"],
+                AttributeNames=["All"],
+            )
+
+            messages = response.get("Messages", [])
+
+            if messages:
+                logger.info(
+                    f"[{self.role.upper()}] ⚡ Found {len(messages)} visible messages, processing..."
+                )
+                sorted_messages = await self._sort_messages_by_timestamp(messages)
+                for msg in sorted_messages:
+                    await self._process_message(self._sqs_client, msg)
+
+                # If we got messages, check if there are more
+                if len(messages) == 10:  # Got max messages, might be more
+                    logger.info(
+                        f"[{self.role.upper()}] Received max messages (10) - may be more, will retry..."
+                    )
+                    # Recursively call to get more messages
+                    await asyncio.sleep(0.5)
+                    await self.trigger_immediate_poll()
+                return
+
+            # Step 4: No visible messages, but in-flight messages exist
+            # These are locked by regular consumer - wait and retry until they become available
+            if in_flight_count > 0:
+                logger.info(
+                    f"[{self.role.upper()}] Step 3: Found {in_flight_count} messages in-flight (locked by regular consumer) - "
+                    f"waiting for them to become available (should be quick - 2s timeout)..."
+                )
+
+                # Wait and retry to catch messages as regular consumer releases them
+                # Messages now use 2s visibility timeout, so they'll be available VERY quickly
+                max_retries = 5  # Reduced since messages timeout in 2s
+                retry_delays = [
+                    0.5,
+                    1.0,
+                    1.5,
+                    2.0,
+                    3.0,
+                ]  # Max ~8s total (messages timeout in 2s)
+
+                for retry_num in range(max_retries):
+                    await asyncio.sleep(retry_delays[retry_num])
+
+                    # Check queue status
+                    try:
+                        queue_attrs = await self._sqs_client.get_queue_attributes(
+                            QueueUrl=self.queue_url,
+                            AttributeNames=[
+                                "ApproximateNumberOfMessages",
+                                "ApproximateNumberOfMessagesNotVisible",
+                            ],
+                        )
+                        current_visible = int(
+                            queue_attrs.get("Attributes", {}).get(
+                                "ApproximateNumberOfMessages", 0
+                            )
+                        )
+                        current_in_flight = int(
+                            queue_attrs.get("Attributes", {}).get(
+                                "ApproximateNumberOfMessagesNotVisible", 0
+                            )
+                        )
+
+                        if current_visible == 0 and current_in_flight == 0:
+                            logger.info(
+                                f"[{self.role.upper()}] All messages processed - no more messages in queue"
+                            )
+                            return
+
+                        logger.debug(
+                            f"[{self.role.upper()}] Retry {retry_num + 1}: Queue has {current_visible} visible, "
+                            f"{current_in_flight} in-flight messages"
+                        )
+                    except Exception as e:
+                        logger.debug(
+                            f"[{self.role.upper()}] Failed to check queue: {e}"
+                        )
+
+                    # Try to receive messages (they may have become visible)
+                    retry_response = await self._sqs_client.receive_message(
+                        QueueUrl=self.queue_url,
+                        MaxNumberOfMessages=10,
+                        WaitTimeSeconds=0,
+                        VisibilityTimeout=346,
+                        MessageAttributeNames=["All"],
+                        AttributeNames=["All"],
+                    )
+                    retry_messages = retry_response.get("Messages", [])
+
+                    if retry_messages:
+                        logger.info(
+                            f"[{self.role.upper()}] ⚡ Found {len(retry_messages)} messages after retry {retry_num + 1} "
+                            f"(became available from regular consumer)"
+                        )
+                        sorted_messages = await self._sort_messages_by_timestamp(
+                            retry_messages
+                        )
+                        for msg in sorted_messages:
+                            await self._process_message(self._sqs_client, msg)
+
+                        # Check if there are more messages
+                        if len(retry_messages) == 10:
+                            logger.info(
+                                f"[{self.role.upper()}] Got max messages - may be more, continuing to poll..."
+                            )
+                            # Continue retrying to get more
+                            continue
+                        else:
+                            # Got all messages
+                            return
+
+                    logger.debug(
+                        f"[{self.role.upper()}] Retry {retry_num + 1}/{max_retries}: No messages yet "
+                        f"(waited {sum(retry_delays[:retry_num+1])}s total)"
+                    )
+
+                logger.info(
+                    f"[{self.role.upper()}] Finished retrying - waited {sum(retry_delays)}s total. "
+                    f"Messages may still be locked by regular consumer."
+                )
+                return
+
+            # No in-flight messages and no visible messages - nothing to do
+            logger.info(
+                f"[{self.role.upper()}] No messages to deliver (no visible, no in-flight)"
+            )
+            return
+
+        except Exception as e:
+            logger.error(
+                f"[{self.role.upper()}] ❌ Error in immediate poll: {e}",
+                exc_info=True,
+            )
+            # Log the full traceback for debugging
+            import traceback
+
+            logger.error(
+                f"[{self.role.upper()}] Full traceback:\n{traceback.format_exc()}"
             )
 
 
@@ -437,9 +855,14 @@ async def start_role_consumers():
     # Create and start consumers
     for config in role_queues:
         if not config["queue_url"]:
-            logger.warning(f"Queue URL not configured for role: {config['role']}")
+            logger.warning(
+                f"⚠️ Queue URL not configured for role: {config['role']} - skipping consumer"
+            )
             continue
 
+        logger.info(
+            f"📦 Creating consumer for role: {config['role']}, queue: {config['queue_url']}"
+        )
         consumer = RoleSQSConsumer(
             role=config["role"],
             queue_url=config["queue_url"],
@@ -452,7 +875,9 @@ async def start_role_consumers():
         task = asyncio.create_task(consumer.start())
         _consumer_tasks.append(task)
 
-    logger.info(f"Started {len(_consumers)} role-based SQS consumers")
+    logger.info(
+        f"✅ Started {len(_consumers)} role-based SQS consumers: {list(_consumers.keys())}"
+    )
 
 
 async def stop_role_consumers():
@@ -483,3 +908,29 @@ async def stop_role_consumers():
     _consumer_tasks.clear()
 
     logger.info("All role-based SQS consumers stopped")
+
+
+async def trigger_immediate_poll_for_role(role: str):
+    """
+    Trigger immediate SQS poll for a specific role.
+
+    This is called when a WebSocket connection is established to ensure
+    immediate delivery of events that were queued while the user was offline.
+
+    Args:
+        role: User role (customer, driver, admin, service_center, company)
+    """
+    global _consumers
+
+    consumer = _consumers.get(role)
+    if not consumer:
+        logger.debug(f"No consumer found for role: {role}")
+        return
+
+    try:
+        await consumer.trigger_immediate_poll()
+    except Exception as e:
+        logger.error(
+            f"Failed to trigger immediate poll for role {role}: {e}",
+            exc_info=True,
+        )

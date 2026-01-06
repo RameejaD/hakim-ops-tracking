@@ -64,6 +64,9 @@ class EventType(str, Enum):
     # Exception events
     CUSTOMER_NOT_AVAILABLE = "customer.not_available"
 
+    # Driver reconnection events
+    DRIVER_RECONNECT_REQUIRED = "driver.reconnect_required"
+
 
 class ActorRole(str, Enum):
     """Roles of actors who can trigger events."""

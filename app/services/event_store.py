@@ -63,7 +63,11 @@ class EventStoreService:
             # Generate deduplication ID if enabled
             if enable_deduplication and booking_id:
                 dedup_id = self._generate_deduplication_id(
-                    event_type, booking_id, datetime.now(timezone.utc)
+                    event_type,
+                    booking_id,
+                    datetime.now(timezone.utc),
+                    actor_role,
+                    dispatch_id,
                 )
 
             # Calculate expiration date
@@ -376,19 +380,50 @@ class EventStoreService:
 
     @staticmethod
     def _generate_deduplication_id(
-        event_type: str, booking_id: UUID, timestamp: datetime
+        event_type: str,
+        booking_id: UUID,
+        timestamp: datetime,
+        actor_role: Optional[str] = None,
+        dispatch_id: Optional[UUID] = None,
     ) -> str:
         """
         Generate deduplication ID for an event.
 
-        Uses hash of (event_type + booking_id + timestamp_minute) to deduplicate
-        events within the same minute.
+        Uses hash of (event_type + booking_id + timestamp_minute + actor_role + dispatch_id)
+        to deduplicate events within the same minute.
+
+        Including actor_role allows the same event type (e.g., service.completed) to be stored
+        multiple times for the same booking if triggered by different actors (e.g., customer vs driver).
+
+        Including dispatch_id allows the same event type from the same actor to be stored
+        multiple times if they're for different dispatches (e.g., booking has multiple dispatches).
+
+        This is important for scenarios where:
+        1. Customer confirms car received (actor_role=customer, dispatch_id=X)
+        2. Driver completes dispatch (actor_role=driver, dispatch_id=X)
+        3. Customer confirms again for different dispatch (actor_role=customer, dispatch_id=Y)
+        All should be stored as separate events.
+
+        Args:
+            event_type: Type of event
+            booking_id: Booking ID
+            timestamp: Event timestamp
+            actor_role: Optional actor role (customer, driver, admin, etc.)
+            dispatch_id: Optional dispatch ID (for dispatch-related events)
+
+        Returns:
+            str: Deduplication ID (SHA256 hash)
         """
         # Round timestamp to minute
         timestamp_minute = timestamp.replace(second=0, microsecond=0)
 
-        # Create unique string
-        unique_str = f"{event_type}:{booking_id}:{timestamp_minute.isoformat()}"
+        # Create unique string - include actor_role and dispatch_id to distinguish events
+        # This allows:
+        # - Same event type from different actors to be stored separately
+        # - Same event type from same actor but different dispatches to be stored separately
+        actor_role_str = actor_role or "unknown"
+        dispatch_id_str = str(dispatch_id) if dispatch_id else "no_dispatch"
+        unique_str = f"{event_type}:{booking_id}:{timestamp_minute.isoformat()}:{actor_role_str}:{dispatch_id_str}"
 
         # Generate SHA256 hash
         dedup_id = hashlib.sha256(unique_str.encode()).hexdigest()
