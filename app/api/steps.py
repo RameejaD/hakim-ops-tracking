@@ -476,6 +476,35 @@ def get_dynamic_display_name(
             # pending: keep original "Car Delivery"
             return original_display_name
 
+    # Handle Towing specific step display names
+    if service_type == "towing":
+        # towing step
+        if step_name == "towing":
+            if step_status == "completed":
+                return "Towing Done"
+            elif step_status == "in_progress":
+                return "Towing Car"
+            # pending: keep original "Tow Car"
+            return original_display_name
+
+        # payment_collection step
+        if step_name == "payment_collection":
+            if step_status == "completed":
+                return "Payment Collected"
+            elif step_status == "in_progress":
+                return "Collecting Payment"
+            # pending: keep original "Collect Payment"
+            return original_display_name
+
+        # car_delivered_confirmation step
+        if step_name == "car_delivered_confirmation":
+            if step_status == "completed":
+                return "Car Delivered"
+            elif step_status == "in_progress":
+                return "Car Delivering"
+            # pending: keep original "Car Delivery Confirmation"
+            return original_display_name
+
     # Default: use original display name for all other cases
     return original_display_name
 

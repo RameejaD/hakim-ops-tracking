@@ -247,19 +247,32 @@ class FeeDetailsService:
         if service_price is not None:
             service_price_float = float(service_price)
             if service_price_float > 0:
+                # Get actual service name from booking data
+                service_name = booking_data.get("service_name", "Service")
+                routing_option = booking_data.get("routing_option", "")
+
+                # For towing, indicate it includes transportation
+                if routing_option == "towing":
+                    description = "Towing service (includes transportation)"
+                else:
+                    description = "Base service price"
+
                 fee_items.append(
                     {
-                        "name": "Service",
-                        "description": "Base service price",
+                        "name": service_name,
+                        "description": description,
                         "price": service_price_float,
                         "type": "service",
                         "addons": [],  # Empty array for services with no addons
                     }
                 )
 
-        # Add transportation cost if available
+        # Add transportation cost if available and greater than 0
+        # For towing services, transportation_cost is 0 (included in service_price)
         transportation_cost = booking_data.get("transportation_cost")
-        if transportation_cost is not None:
+        routing_option = booking_data.get("routing_option", "")
+
+        if transportation_cost is not None and routing_option != "towing":
             transportation_cost_float = float(transportation_cost)
             if transportation_cost_float > 0:
                 fee_items.append(
