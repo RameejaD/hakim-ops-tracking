@@ -34,7 +34,7 @@ class FeeDetailsService:
             authorization: Authorization header (Bearer token)
 
         Returns:
-            Dictionary with fee breakdown, subtotal, VAT, and total
+            Dictionary with fee breakdown, subtotal, and total
         """
         try:
             # Fetch booking details
@@ -184,34 +184,13 @@ class FeeDetailsService:
 
                 subtotal: float = sum(calculate_item_total(item) for item in fee_items)
 
-                # Get total from quotation (includes VAT if applicable) - handle None
+                # Get total from quotation - handle None
                 total_amount_val = quote_data.get("total_amount")
-                total = float(total_amount_val) if total_amount_val is not None else 0.0
-
-                # Calculate VAT (difference between total and subtotal)
-                vat_amount = total - subtotal
-
-                # If VAT amount is 0 or negative, fetch VAT from config and recalculate
-                if vat_amount <= 0 and subtotal > 0:
-                    # Get VAT percentage from config table
-                    vat_percentage = await self._get_vat_from_config()
-                    if vat_percentage is None or vat_percentage == 0:
-                        # Fallback: calculate from difference if total > subtotal
-                        if total > subtotal:
-                            vat_amount = total - subtotal
-                            vat_percentage = (vat_amount / subtotal) * 100
-                        else:
-                            vat_percentage = 0.0
-                            vat_amount = 0.0
-                    else:
-                        # Calculate VAT amount from percentage
-                        vat_amount = (subtotal * vat_percentage) / 100
-                        total = subtotal + vat_amount
-                else:
-                    # VAT is already included in total, calculate percentage
-                    vat_percentage = 0.0
-                    if subtotal > 0:
-                        vat_percentage = (vat_amount / subtotal) * 100
+                total = (
+                    float(total_amount_val)
+                    if total_amount_val is not None
+                    else subtotal
+                )
 
                 return {
                     "booking_id": str(quote_data.get("booking_id")),
@@ -219,8 +198,6 @@ class FeeDetailsService:
                     "price_mode": "contact_call_centre",
                     "fee_breakdown": fee_items,
                     "subtotal": round(subtotal, 2),
-                    "vat_percentage": round(vat_percentage, 2),
-                    "vat_amount": round(vat_amount, 2),
                     "total": round(total, 2),
                     "currency": quote_data.get("currency", "IQD"),
                 }
@@ -302,36 +279,9 @@ class FeeDetailsService:
         # Calculate subtotal
         subtotal: float = sum(float(item["price"]) for item in fee_items)
 
-        # Get VAT details - handle None values
-        vat_percentage_val = booking_data.get("vat_percentage")
-        vat_percentage = (
-            float(vat_percentage_val) if vat_percentage_val is not None else None
-        )
-
-        vat_amount_val = booking_data.get("vat_amount")
-        vat_amount = float(vat_amount_val) if vat_amount_val is not None else 0.0
-
         # Get total - handle None values
         total_amount_val = booking_data.get("total_amount")
-        total = float(total_amount_val) if total_amount_val is not None else 0.0
-
-        # Calculate VAT percentage if missing but vat_amount exists
-        if vat_percentage is None:
-            if vat_amount > 0 and subtotal > 0:
-                # Calculate VAT percentage from vat_amount and subtotal
-                vat_percentage = (vat_amount / subtotal) * 100
-            else:
-                # Try to get VAT from config table if database is available
-                vat_percentage = await self._get_vat_from_config()
-                if vat_percentage is None:
-                    vat_percentage = 0.0
-
-        # If total doesn't match subtotal + VAT, adjust
-        if abs(total - (subtotal + vat_amount)) > 0.01:
-            # Recalculate VAT from total
-            vat_amount = total - subtotal
-            if subtotal > 0:
-                vat_percentage = (vat_amount / subtotal) * 100
+        total = float(total_amount_val) if total_amount_val is not None else subtotal
 
         return {
             "booking_id": str(booking_data.get("booking_id")),
@@ -339,46 +289,9 @@ class FeeDetailsService:
             "price_mode": "show_price",
             "fee_breakdown": fee_items,
             "subtotal": round(subtotal, 2),
-            "vat_percentage": round(vat_percentage, 2),
-            "vat_amount": round(vat_amount, 2),
             "total": round(total, 2),
             "currency": "IQD",  # Default currency
         }
-
-    async def _get_vat_from_config(self) -> Optional[float]:
-        """
-        Get VAT percentage from vat_config table if database is available.
-
-        Returns:
-            VAT percentage as float, or None if not available
-        """
-        if not self.db:
-            return None
-
-        try:
-            # Try to query vat_config table
-            # Note: This assumes ops-tracking has access to the same database
-            # If not, this will fail gracefully
-            from sqlalchemy import text
-
-            result = await self.db.execute(
-                text("""
-                    SELECT vat_percentage
-                    FROM vat_config
-                    WHERE is_active = true
-                    ORDER BY is_default DESC, effective_from DESC
-                    LIMIT 1
-                """)
-            )
-            row = result.first()
-            if row:
-                return float(row[0])
-        except Exception as e:
-            # If table doesn't exist or database is different, log and return None
-            logger.debug(f"Could not fetch VAT from config table: {e}")
-            return None
-
-        return None
 
 
 def get_fee_service(db: Optional[AsyncSession] = None) -> FeeDetailsService:
