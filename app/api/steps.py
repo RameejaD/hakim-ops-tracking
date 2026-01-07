@@ -307,12 +307,13 @@ async def initialize_steps(
         "hakim_valet": ServiceType.HAKIM_VALET,
         "service_centre": ServiceType.SERVICE_CENTER,
         "service_center": ServiceType.SERVICE_CENTER,
-        "towing": ServiceType.TOWING,
+        "tow_partner": ServiceType.TOWING,
         # Legacy support
         "general_repair": ServiceType.GENERAL_REPAIR,
         "quick_service": ServiceType.QUICK_SERVICE,
         "emergency": ServiceType.EMERGENCY,
         "tow": ServiceType.TOW,
+        "towing": ServiceType.TOWING,  # Legacy support
     }
 
     # Determine which field to use (routing_option takes priority)
@@ -475,7 +476,7 @@ def get_dynamic_display_name(
             return original_display_name
 
     # Handle Towing specific step display names
-    if service_type == "towing":
+    if service_type in ["towing", "tow_partner"]:
         # towing step
         if step_name == "towing":
             if step_status == "completed":

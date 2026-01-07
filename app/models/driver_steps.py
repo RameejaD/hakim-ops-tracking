@@ -29,7 +29,7 @@ class ServiceType(str, Enum):
     HAKIM_VAN = "hakim_van"  # Mobile service van
     HAKIM_VALET = "hakim_valet"  # Pickup, service at center, return
     SERVICE_CENTER = "service_center"  # Customer drives to center
-    TOWING = "towing"  # Towing service (always quotation-based)
+    TOWING = "tow_partner"  # Towing service
 
 
 class StepStatus(str, Enum):
