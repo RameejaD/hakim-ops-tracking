@@ -79,7 +79,9 @@ class FeeDetailsService:
                     )
                 else:
                     # Use fixed price from booking
-                    return await self._get_fee_details_from_booking(booking_data)
+                    return await self._get_fee_details_from_booking(
+                        booking_data, authorization
+                    )
 
         except httpx.HTTPError as e:
             logger.error(f"HTTP error fetching fee details: {e}", exc_info=True)
@@ -206,12 +208,15 @@ class FeeDetailsService:
             logger.error(f"HTTP error fetching quotation: {e}", exc_info=True)
             raise ValueError(f"Failed to fetch quotation: {str(e)}")
 
-    async def _get_fee_details_from_booking(self, booking_data: Dict) -> Dict:
+    async def _get_fee_details_from_booking(
+        self, booking_data: Dict, authorization: str
+    ) -> Dict:
         """
         Get fee details from booking (fixed price scenario).
 
         Args:
             booking_data: Booking data dictionary
+            authorization: Authorization header
 
         Returns:
             Dictionary with fee breakdown from booking
@@ -224,8 +229,21 @@ class FeeDetailsService:
         if service_price is not None:
             service_price_float = float(service_price)
             if service_price_float > 0:
-                # Get actual service name from booking data
-                service_name = booking_data.get("service_name", "Service")
+                # Get service name from service_catalog nested object
+                service_name = "Service"  # Default
+                service_catalog = booking_data.get("service_catalog")
+
+                if service_catalog and isinstance(service_catalog, dict):
+                    # Extract name from service_catalog
+                    service_name = service_catalog.get("name", "Service")
+                    logger.info(
+                        f"Using service name from service_catalog: {service_name}"
+                    )
+                else:
+                    logger.warning(
+                        "No service_catalog found in booking data, using default 'Service'"
+                    )
+
                 routing_option = booking_data.get("routing_option", "")
 
                 # For towing, indicate it includes transportation
