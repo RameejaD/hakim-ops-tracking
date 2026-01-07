@@ -169,31 +169,24 @@ SERVICE_TYPE_STEPS = {
         },
     ],
     ServiceType.TOWING: [
-        # Always requires quotation (no fixed price)
-        {"order": 1, "name": "pending_quotation", "display_name": "Pending Quotation"},
+        # Driver workflow only (quotation handled separately by admin)
+        {"order": 1, "name": "drive_to_location", "display_name": "Drive to Location"},
         {
             "order": 2,
-            "name": "quotation_sent",
-            "display_name": "Quotation Sent",
-            "requires_approval": True,
-        },
-        {
-            "order": 3,
-            "name": "quotation_approved",
-            "display_name": "Quotation Approved",
-        },
-        {"order": 4, "name": "drive_to_location", "display_name": "Drive to Location"},
-        {
-            "order": 5,
             "name": "check_car",
             "display_name": "Check Car",
             "requires_approval": True,
         },
-        {"order": 6, "name": "towing", "display_name": "Towing"},
+        {"order": 3, "name": "towing", "display_name": "Tow Car"},
         {
-            "order": 7,
+            "order": 4,
+            "name": "payment_collection",
+            "display_name": "Collect Payment",
+        },
+        {
+            "order": 5,
             "name": "car_delivered_confirmation",
-            "display_name": "Car Delivered",
+            "display_name": "Car Delivery Confirmation",
         },
     ],
     ServiceType.SERVICE_CENTER: [
@@ -261,7 +254,8 @@ def get_steps_for_service(
             step for step in base_steps if step["name"] != "payment_collection"
         ]
 
-    # Towing always requires quotation, steps already included
+    # Towing uses driver-focused steps (quotation handled separately)
+    # No quotation steps added dynamically for towing
     if service_type == ServiceType.TOWING:
         return base_steps
 
