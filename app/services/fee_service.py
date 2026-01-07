@@ -247,7 +247,7 @@ class FeeDetailsService:
                 routing_option = booking_data.get("routing_option", "")
 
                 # For towing, indicate it includes transportation
-                if routing_option == "towing":
+                if routing_option == "tow_partner":
                     description = "Towing service (includes transportation)"
                 else:
                     description = "Base service price"
@@ -267,7 +267,10 @@ class FeeDetailsService:
         transportation_cost = booking_data.get("transportation_cost")
         routing_option = booking_data.get("routing_option", "")
 
-        if transportation_cost is not None and routing_option != "towing":
+        if transportation_cost is not None and routing_option not in [
+            "towing",
+            "tow_partner",
+        ]:
             transportation_cost_float = float(transportation_cost)
             if transportation_cost_float > 0:
                 fee_items.append(
