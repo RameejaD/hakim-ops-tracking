@@ -159,10 +159,8 @@ class FeeDetailsResponse(BaseModel):
     fee_breakdown: List[ServiceFeeItem | PartFeeItem] = Field(
         ..., description="List of fee items (services and parts) with breakdown"
     )
-    subtotal: float = Field(..., description="Subtotal before VAT")
-    vat_percentage: float = Field(..., description="VAT percentage")
-    vat_amount: float = Field(..., description="VAT amount")
-    total: float = Field(..., description="Total amount including VAT")
+    subtotal: float = Field(..., description="Subtotal")
+    total: float = Field(..., description="Total amount")
     currency: str = Field(default="IQD", description="Currency code")
 
 
@@ -309,12 +307,13 @@ async def initialize_steps(
         "hakim_valet": ServiceType.HAKIM_VALET,
         "service_centre": ServiceType.SERVICE_CENTER,
         "service_center": ServiceType.SERVICE_CENTER,
-        "towing": ServiceType.TOWING,
+        "tow_partner": ServiceType.TOWING,
         # Legacy support
         "general_repair": ServiceType.GENERAL_REPAIR,
         "quick_service": ServiceType.QUICK_SERVICE,
         "emergency": ServiceType.EMERGENCY,
         "tow": ServiceType.TOW,
+        "towing": ServiceType.TOWING,  # Legacy support
     }
 
     # Determine which field to use (routing_option takes priority)
@@ -474,6 +473,35 @@ def get_dynamic_display_name(
             elif step_status == "in_progress":
                 return "Car Delivering"
             # pending: keep original "Car Delivery"
+            return original_display_name
+
+    # Handle Towing specific step display names
+    if service_type in ["towing", "tow_partner"]:
+        # towing step
+        if step_name == "towing":
+            if step_status == "completed":
+                return "Towing Done"
+            elif step_status == "in_progress":
+                return "Towing Car"
+            # pending: keep original "Tow Car"
+            return original_display_name
+
+        # payment_collection step
+        if step_name == "payment_collection":
+            if step_status == "completed":
+                return "Payment Collected"
+            elif step_status == "in_progress":
+                return "Collecting Payment"
+            # pending: keep original "Collect Payment"
+            return original_display_name
+
+        # car_delivered_confirmation step
+        if step_name == "car_delivered_confirmation":
+            if step_status == "completed":
+                return "Car Delivered"
+            elif step_status == "in_progress":
+                return "Car Delivering"
+            # pending: keep original "Car Delivery Confirmation"
             return original_display_name
 
     # Default: use original display name for all other cases
@@ -933,7 +961,7 @@ async def get_fee_details(
     - Checks if quotation_id exists
     - If yes, fetches quotation details and builds breakdown
     - If no, uses booking's fixed price fields
-    - Returns unified format with fee breakdown, subtotal, VAT, and total
+    - Returns unified format with fee breakdown, subtotal, and total
 
     Only works for cash/COD payment methods.
     """
@@ -979,8 +1007,6 @@ async def get_fee_details(
             price_mode=fee_details["price_mode"],
             fee_breakdown=[convert_item(item) for item in fee_details["fee_breakdown"]],
             subtotal=fee_details["subtotal"],
-            vat_percentage=fee_details["vat_percentage"],
-            vat_amount=fee_details["vat_amount"],
             total=fee_details["total"],
             currency=fee_details.get("currency", "IQD"),
         )
