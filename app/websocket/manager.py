@@ -132,10 +132,23 @@ class WebSocketManager:
         try:
             from app.consumers.role_sqs_consumer import trigger_immediate_poll_for_role
 
+            # Map JWT role to SQS consumer role
+            # JWT roles: customer, driver, admin, service_center_admin, company_admin
+            # Consumer roles: customer, driver, admin, service_center, company
+            role_mapping = {
+                "service_center_admin": "service_center",
+                "company_admin": "company",
+                # Other roles map directly
+                "customer": "customer",
+                "driver": "driver",
+                "admin": "admin",
+            }
+            consumer_role = role_mapping.get(user_role, user_role)
+
             # Trigger in background to not block connection
-            asyncio.create_task(trigger_immediate_poll_for_role(user_role))
+            asyncio.create_task(trigger_immediate_poll_for_role(consumer_role))
             logger.info(
-                f"⚡ Triggered immediate SQS poll for role={user_role} (user_id={user_id}) to deliver pending events"
+                f"⚡ Triggered immediate SQS poll for consumer_role={consumer_role} (user_role={user_role}, user_id={user_id}) to deliver pending events"
             )
         except Exception as e:
             logger.warning(
@@ -586,11 +599,16 @@ class WebSocketManager:
         # Mark as sent to this connection
         self._sent_events[connection_id].add(event_id)
 
-        # Limit set size to prevent memory leaks (keep last 1000 events per connection)
-        if len(self._sent_events[connection_id]) > 1000:
-            # Remove oldest events (convert to list, remove first 100)
+        # FIX #1: Limit set size to prevent memory leaks (keep last 500 events per connection)
+        # Reduced from 1000 to 500 and cleanup more aggressively
+        if len(self._sent_events[connection_id]) > 500:
+            # Remove oldest 250 events (50% cleanup)
             events_list = list(self._sent_events[connection_id])
-            self._sent_events[connection_id] = set(events_list[100:])
+            self._sent_events[connection_id] = set(events_list[250:])
+            logger.debug(
+                f"Cleaned up event deduplication cache for connection {connection_id}: "
+                f"kept last 250 events"
+            )
 
         return False
 

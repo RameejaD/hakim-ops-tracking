@@ -44,10 +44,6 @@ class Settings(BaseSettings):
     SNS_DRIVER_EVENTS_TOPIC_ARN: str = ""
     SNS_PAYMENT_EVENTS_TOPIC_ARN: str = ""
 
-    # SQS Queues
-    SQS_WEBSOCKET_EVENTS_QUEUE_URL: str = ""
-    SQS_EVENTS_DEAD_LETTER_QUEUE_URL: str = ""
-
     # Role-Based SQS Queues for Guaranteed Delivery
     SQS_CUSTOMER_EVENTS_QUEUE_URL: str = ""
     SQS_CUSTOMER_EVENTS_DLQ_URL: str = ""

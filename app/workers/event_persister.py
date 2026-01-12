@@ -8,6 +8,7 @@ ensuring the critical request path stays fast while events are reliably stored.
 import asyncio
 import json
 import logging
+import time
 from typing import Optional, Awaitable, List, cast
 from uuid import UUID
 
@@ -29,6 +30,16 @@ _worker_tasks: List[asyncio.Task] = []
 # Event queue name
 EVENT_QUEUE_KEY = "hakim:event_queue"
 
+# FIX #2: Max retry count to prevent unbounded Redis queue growth
+MAX_EVENT_RETRY_COUNT = 5
+EVENT_RETRY_KEY_PREFIX = "hakim:event_retry:"
+
+# FIX #5: Circuit breaker for SNS failures
+SNS_CIRCUIT_BREAKER_THRESHOLD = 10  # Consecutive failures before opening circuit
+SNS_CIRCUIT_BREAKER_TIMEOUT = 60  # Seconds to wait before retrying SNS
+_sns_failure_count = 0
+_sns_circuit_open_until: Optional[float] = None
+
 
 async def get_redis_client() -> redis.Redis:
     """Get or create Redis client for event queue."""
@@ -43,7 +54,7 @@ async def get_redis_client() -> redis.Redis:
     return _redis_client
 
 
-async def enqueue_event(event_payload: dict) -> bool:
+async def enqueue_event(event_payload: dict, retry_count: int = 0) -> bool:
     """
     Enqueue an event for background processing.
 
@@ -51,19 +62,24 @@ async def enqueue_event(event_payload: dict) -> bool:
 
     Args:
         event_payload: Complete event data including metadata
+        retry_count: Current retry attempt (default 0)
 
     Returns:
         True if enqueued successfully
     """
     try:
         client = await get_redis_client()
+
+        # FIX #2: Add retry count to payload
+        event_payload["_retry_count"] = retry_count
         event_json = json.dumps(event_payload)
 
         # Push to Redis list (LPUSH = add to head, RPOP = remove from tail)
         await cast(Awaitable[int], client.lpush(EVENT_QUEUE_KEY, event_json))
 
         logger.debug(
-            f"📥 Enqueued event for background processing: {event_payload.get('event_type')}"
+            f"📥 Enqueued event for background processing: {event_payload.get('event_type')} "
+            f"(retry_count={retry_count})"
         )
         return True
 
@@ -84,6 +100,9 @@ async def process_event(event_payload: dict, db: AsyncSession) -> bool:
     Returns:
         True if processed successfully
     """
+    # FIX #5: Declare global variables at function start
+    global _sns_failure_count, _sns_circuit_open_until
+
     try:
         event_type = event_payload.get("event_type")
         event_data = event_payload.get("event_data")
@@ -139,23 +158,74 @@ async def process_event(event_payload: dict, db: AsyncSession) -> bool:
                 "data": event_data,
             }
 
-            sns_success = publish_event_to_sns(
-                event_type=event_type,
-                event_data={
-                    "event": event_for_sns,
-                    "target_rooms": target_rooms,
-                },
-                booking_id=booking_uuid,
-            )
+            # Publish to SNS only if not in local mode
+            if not settings.EVENTS_LOCAL_MODE:
+                # FIX #5: Check circuit breaker before attempting SNS publish
+                current_time = time.time()
 
-            if sns_success:
-                logger.info(f"☁️  [2/2] Published to SNS: {event_type}")
+                # Check if circuit is open
+                if _sns_circuit_open_until and current_time < _sns_circuit_open_until:
+                    logger.warning(
+                        f"⚠️  [2/2] SNS circuit breaker OPEN - skipping publish for {event_type} "
+                        f"(retry in {int(_sns_circuit_open_until - current_time)}s)"
+                    )
+                else:
+                    # Circuit closed or timeout expired - try to publish
+                    if (
+                        _sns_circuit_open_until
+                        and current_time >= _sns_circuit_open_until
+                    ):
+                        logger.info(
+                            "🔄 SNS circuit breaker timeout expired - attempting to close circuit"
+                        )
+                        _sns_circuit_open_until = None
+                        _sns_failure_count = 0
+
+                    sns_success = publish_event_to_sns(
+                        event_type=event_type,
+                        event_data={
+                            "event": event_for_sns,
+                            "target_rooms": target_rooms,
+                        },
+                        booking_id=booking_uuid,
+                    )
+
+                    if sns_success:
+                        logger.info(f"☁️  [2/2] Published to SNS: {event_type}")
+                        # Reset failure count on success
+                        _sns_failure_count = 0
+                    else:
+                        _sns_failure_count += 1
+                        logger.warning(
+                            f"⚠️  [2/2] Failed to publish to SNS: {event_type} "
+                            f"(failure {_sns_failure_count}/{SNS_CIRCUIT_BREAKER_THRESHOLD})"
+                        )
+
+                        # Open circuit if threshold reached
+                        if _sns_failure_count >= SNS_CIRCUIT_BREAKER_THRESHOLD:
+                            _sns_circuit_open_until = (
+                                current_time + SNS_CIRCUIT_BREAKER_TIMEOUT
+                            )
+                            logger.error(
+                                f"🚨 SNS circuit breaker OPENED after {SNS_CIRCUIT_BREAKER_THRESHOLD} "
+                                f"consecutive failures - will retry in {SNS_CIRCUIT_BREAKER_TIMEOUT}s"
+                            )
             else:
-                logger.warning(f"⚠️  [2/2] Failed to publish to SNS: {event_type}")
+                logger.debug(
+                    f"🏠 [2/2] Skipping SNS publish (local mode): {event_type}"
+                )
 
         except Exception as e:
             logger.error(f"❌ [2/2] Failed to publish to SNS: {e}", exc_info=True)
             # SNS failure is not critical - event is already in DB
+            # FIX #5: Increment failure count on exception
+            _sns_failure_count += 1
+            if _sns_failure_count >= SNS_CIRCUIT_BREAKER_THRESHOLD:
+                _sns_circuit_open_until = time.time() + SNS_CIRCUIT_BREAKER_TIMEOUT
+                logger.error(
+                    f"🚨 SNS circuit breaker OPENED after {SNS_CIRCUIT_BREAKER_THRESHOLD} "
+                    f"consecutive failures (exception) - will retry in {SNS_CIRCUIT_BREAKER_TIMEOUT}s"
+                )
 
         # Commit transaction
         await db.commit()
@@ -214,6 +284,7 @@ async def event_persister_worker(
             async with AsyncSessionLocal() as db:
                 success_count = 0
                 failed_count = 0
+                max_retry_exceeded_count = 0
 
                 for event_payload in events_batch:
                     success = await process_event(event_payload, db)
@@ -222,12 +293,28 @@ async def event_persister_worker(
                         success_count += 1
                     else:
                         failed_count += 1
-                        # Re-enqueue failed events for retry
-                        await enqueue_event(event_payload)
+
+                        # FIX #2: Check retry count before re-enqueuing
+                        retry_count = event_payload.get("_retry_count", 0)
+
+                        if retry_count < MAX_EVENT_RETRY_COUNT:
+                            # Re-enqueue failed events for retry
+                            await enqueue_event(event_payload, retry_count + 1)
+                            logger.warning(
+                                f"⚠️ Re-enqueuing failed event (retry {retry_count + 1}/{MAX_EVENT_RETRY_COUNT}): "
+                                f"{event_payload.get('event_type')}"
+                            )
+                        else:
+                            max_retry_exceeded_count += 1
+                            logger.error(
+                                f"❌ Event failed after {MAX_EVENT_RETRY_COUNT} retries, discarding: "
+                                f"{event_payload.get('event_type')} (event_id={event_payload.get('event_data', {}).get('event', {}).get('metadata', {}).get('event_id')})"
+                            )
+                            # TODO: Send to DLQ or alert system
 
                 logger.info(
                     f"📊 Worker #{worker_id} processed batch: "
-                    f"{success_count} success, {failed_count} failed"
+                    f"{success_count} success, {failed_count} failed, {max_retry_exceeded_count} discarded"
                 )
 
         except asyncio.CancelledError:

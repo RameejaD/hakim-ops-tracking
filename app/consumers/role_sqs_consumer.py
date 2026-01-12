@@ -16,6 +16,7 @@ from uuid import UUID
 import aioboto3
 from botocore.exceptions import ClientError
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
@@ -53,7 +54,16 @@ class RoleSQSConsumer:
         self.session = aioboto3.Session()
         self.ws_manager = get_websocket_manager()
         self._sqs_client = None  # Will be set when consumer starts
-        logger.info(f"Initialized {role} SQS consumer for queue: {queue_url}")
+        self._db_session: Optional[AsyncSession] = (
+            None  # FIX #3: Reuse DB session per consumer
+        )
+        self._should_poll = (
+            True  # Start polling by default (will disable after consecutive failures)
+        )
+        self._consecutive_no_delivery = 0  # Track consecutive failed deliveries
+        logger.info(
+            f"[{self.role.upper()}] Initialized SQS consumer for queue: {queue_url}"
+        )
 
     async def start(self):
         """Start consuming messages from the queue."""
@@ -62,25 +72,33 @@ class RoleSQSConsumer:
             f"[{self.role.upper()}] 🚀 Starting SQS consumer for queue: {self.queue_url}"
         )
 
-        async with self.session.client(
-            "sqs",
-            region_name=settings.AWS_SNS_REGION,
-        ) as sqs_client:
-            self._sqs_client = sqs_client  # Store for immediate poll
-            logger.info(
-                f"[{self.role.upper()}] Consumer loop started, beginning polling..."
-            )
-            while self.running:
-                try:
-                    await self._poll_messages(sqs_client)
-                except Exception as e:
-                    logger.error(
-                        f"[{self.role.upper()}] Error in consumer loop: {e}",
-                        exc_info=True,
-                    )
-                    await asyncio.sleep(5)  # Back off on errors
-            logger.info(f"[{self.role.upper()}] Consumer loop stopped")
-            self._sqs_client = None  # Clear when stopped
+        # FIX #3: Create single DB session for this consumer's lifetime
+        # pyrefly: ignore [bad-context-manager]
+        async with AsyncSessionLocal() as db_session:
+            # pyrefly: ignore [bad-assignment]
+            self._db_session = db_session
+
+            async with self.session.client(
+                "sqs",
+                region_name=settings.AWS_SNS_REGION,
+            ) as sqs_client:
+                self._sqs_client = sqs_client  # Store for immediate poll
+                logger.info(
+                    f"[{self.role.upper()}] Consumer loop started with dedicated DB session, beginning polling..."
+                )
+                while self.running:
+                    try:
+                        await self._poll_messages(sqs_client)
+                    except Exception as e:
+                        logger.error(
+                            f"[{self.role.upper()}] Error in consumer loop: {e}",
+                            exc_info=True,
+                        )
+                        await asyncio.sleep(5)  # Back off on errors
+                logger.info(f"[{self.role.upper()}] Consumer loop stopped")
+                self._sqs_client = None  # Clear when stopped
+
+            self._db_session = None  # Clear DB session
 
     async def stop(self):
         """Stop consuming messages."""
@@ -91,14 +109,27 @@ class RoleSQSConsumer:
         """
         Poll messages from SQS queue with long polling.
 
+        Only polls if we should be polling (enabled by recent connections).
+
         Args:
             sqs_client: Async SQS client
         """
+        # Check if we should poll (disabled after many failed deliveries, re-enabled on reconnection)
+        if not self._should_poll:
+            logger.debug(
+                f"[{self.role.upper()}] Polling paused - no active connections detected "
+                f"(will resume when connection established)"
+            )
+            await asyncio.sleep(
+                30
+            )  # Sleep 30s when polling disabled (will resume on reconnect)
+            return
+
         try:
             response = await sqs_client.receive_message(
                 QueueUrl=self.queue_url,
                 MaxNumberOfMessages=10,  # Process up to 10 messages at a time
-                WaitTimeSeconds=2,  # Short polling for faster reconnection delivery
+                WaitTimeSeconds=20,  # FIX #4: Long polling (20s) reduces AWS API calls & costs
                 VisibilityTimeout=346,  # ~6 minutes - allows 4 days retention with maxReceiveCount=1000 (AWS max)
                 MessageAttributeNames=["All"],
                 AttributeNames=["All"],
@@ -126,7 +157,28 @@ class RoleSQSConsumer:
 
             # Process messages sequentially to maintain order
             for msg in sorted_messages:
-                await self._process_message(sqs_client, msg)
+                delivered = await self._process_message(sqs_client, msg)
+
+                # Track delivery success to determine if polling should continue
+                if delivered:
+                    self._consecutive_no_delivery = 0  # Reset on successful delivery
+                else:
+                    self._consecutive_no_delivery += 1
+
+            # Disable polling after many consecutive failed deliveries (no active connections)
+            # 20 failed deliveries = 6-30 minutes depending on traffic:
+            # - High traffic (20 different events): ~6-10 minutes until pause
+            # - Low traffic (1 event retrying): ~30 minutes until pause
+            # - Typical scenario: ~10-15 minutes until pause
+            # After pause, polling resumes only when user reconnects
+            if self._consecutive_no_delivery >= 20:
+                self._should_poll = False
+                logger.info(
+                    f"[{self.role.upper()}] 🛑 Pausing polling - no successful deliveries after "
+                    f"{self._consecutive_no_delivery} attempts (no active connections). "
+                    f"Polling will resume on next WebSocket connection."
+                )
+                self._consecutive_no_delivery = 0  # Reset counter
 
         except ClientError as e:
             logger.error(f"[{self.role.upper()}] SQS receive error: {e}")
@@ -205,7 +257,7 @@ class RoleSQSConsumer:
         # Return sorted messages
         return [msg for _, msg in messages_with_timestamps]
 
-    async def _process_message(self, sqs_client, message: Dict[str, Any]):
+    async def _process_message(self, sqs_client, message: Dict[str, Any]) -> bool:
         """
         Process a single SQS message.
 
@@ -218,6 +270,9 @@ class RoleSQSConsumer:
         Args:
             sqs_client: Async SQS client
             message: SQS message
+
+        Returns:
+            bool: True if message was delivered successfully, False otherwise
         """
         receipt_handle = message["ReceiptHandle"]
         message_id = message["MessageId"]
@@ -249,21 +304,19 @@ class RoleSQSConsumer:
             )
 
             # DEBUG: Log event structure to understand the issue
-            logger.info(
-                f"[{self.role.upper()}] DEBUG - Event keys: {list(event.keys())}"
-            )
+            logger.debug(f"[{self.role.upper()}] Event keys: {list(event.keys())}")
             if "event_data" in event:
-                logger.info(
-                    f"[{self.role.upper()}] DEBUG - event_data keys: {list(event_data.keys())}"
+                logger.debug(
+                    f"[{self.role.upper()}] event_data keys: {list(event_data.keys())}"
                 )
-            logger.info(
-                f"[{self.role.upper()}] DEBUG - target_rooms (from event_data): {event_data.get('target_rooms', [])}"
+            logger.debug(
+                f"[{self.role.upper()}] target_rooms (from event_data): {event_data.get('target_rooms', [])}"
             )
-            logger.info(
-                f"[{self.role.upper()}] DEBUG - target_rooms (from event top-level): {event.get('target_rooms', [])}"
+            logger.debug(
+                f"[{self.role.upper()}] target_rooms (from event top-level): {event.get('target_rooms', [])}"
             )
-            logger.info(
-                f"[{self.role.upper()}] DEBUG - Final target_rooms used: {target_rooms}"
+            logger.debug(
+                f"[{self.role.upper()}] Final target_rooms used: {target_rooms}"
             )
 
             # Filter to only rooms for this consumer's role
@@ -301,8 +354,8 @@ class RoleSQSConsumer:
                             f"(doesn't match {self.role} pattern)"
                         )
 
-            logger.info(
-                f"[{self.role.upper()}] DEBUG - Processing event: {event_type} "
+            logger.debug(
+                f"[{self.role.upper()}] Processing event: {event_type} "
                 f"for rooms: {role_specific_rooms} (filtered from {len(target_rooms)} total)"
             )
 
@@ -317,14 +370,14 @@ class RoleSQSConsumer:
                 return
 
             # Attempt WebSocket delivery
-            logger.info(
-                f"[{self.role.upper()}] DEBUG - Attempting WebSocket delivery to rooms: {role_specific_rooms}"
+            logger.debug(
+                f"[{self.role.upper()}] Attempting WebSocket delivery to rooms: {role_specific_rooms}"
             )
             ws_delivered = await self._try_websocket_delivery(
                 event, role_specific_rooms
             )
-            logger.info(
-                f"[{self.role.upper()}] DEBUG - WebSocket delivery result: {ws_delivered}"
+            logger.debug(
+                f"[{self.role.upper()}] WebSocket delivery result: {ws_delivered}"
             )
 
             # Update delivery status in event_log
@@ -348,6 +401,7 @@ class RoleSQSConsumer:
                 logger.debug(
                     f"[{self.role.upper()}] ✅ Delivered and deleted message {message_id}"
                 )
+                return True  # Successfully delivered
             else:
                 # Option B: Check if connections exist NOW before leaving in timeout
                 # This handles the case where user connects while message is being processed
@@ -378,30 +432,39 @@ class RoleSQSConsumer:
                         logger.info(
                             f"[{self.role.upper()}] ✅ Delivered on retry and deleted message {message_id}"
                         )
-                        return  # Message delivered, exit early
+                        return True  # Message delivered successfully
                     else:
                         logger.info(
                             f"[{self.role.upper()}] ⚠️ Retry delivery failed (connections may have disconnected)"
                         )
 
-                # No connections - set VERY SHORT visibility timeout for immediate reconnection
-                # Use 2 seconds so messages become available almost immediately when user reconnects
-                # This allows immediate_poll to catch them within 1-3 seconds
+                # No connections - use exponential backoff visibility timeout
+                # This allows fast reconnection (5-30s) while preventing infinite loops
                 try:
+                    # Get how many times this message has been received from SQS
+                    receive_count = int(
+                        message.get("Attributes", {}).get("ApproximateReceiveCount", 1)
+                    )
+
+                    # Exponential backoff: 5s, 10s, 20s, 40s, 80s, then cap at 120s
+                    # This gives fast reconnection for short disconnects while avoiding loops
+                    visibility_timeout = min(5 * (2 ** (receive_count - 1)), 120)
+
                     await sqs_client.change_message_visibility(
                         QueueUrl=self.queue_url,
                         ReceiptHandle=receipt_handle,
-                        VisibilityTimeout=2,  # Very short timeout - becomes visible in 2 seconds
+                        VisibilityTimeout=visibility_timeout,
                     )
                     logger.info(
-                        f"[{self.role.upper()}] ⚠️ No connections - set short visibility timeout (2s) "
-                        f"for message {message_id} (will be available quickly for immediate poll)"
+                        f"[{self.role.upper()}] ⚠️ No connections - set {visibility_timeout}s visibility timeout "
+                        f"(attempt #{receive_count}, exponential backoff)"
                     )
                 except Exception as e:
                     logger.warning(
-                        f"[{self.role.upper()}] Failed to set short visibility timeout: {e}. "
-                        f"Message will use default timeout."
+                        f"[{self.role.upper()}] Failed to set visibility timeout: {e}"
                     )
+
+                return False  # No delivery made
 
         except json.JSONDecodeError as e:
             logger.error(
@@ -411,6 +474,7 @@ class RoleSQSConsumer:
             await sqs_client.delete_message(
                 QueueUrl=self.queue_url, ReceiptHandle=receipt_handle
             )
+            return False  # Malformed message, count as no delivery
 
         except Exception as e:
             logger.error(
@@ -418,6 +482,7 @@ class RoleSQSConsumer:
                 exc_info=True,
             )
             # Don't delete - let it retry (will go to DLQ after max retries)
+            return False  # Error processing, count as no delivery
 
     async def _try_websocket_delivery(
         self, event: Dict[str, Any], target_rooms: List[str]
@@ -455,7 +520,7 @@ class RoleSQSConsumer:
 
         for room in target_rooms:
             try:
-                logger.info(f"[{self.role.upper()}] DEBUG - Sending to room: {room}")
+                logger.debug(f"[{self.role.upper()}] Sending to room: {room}")
                 sent_count = await self.ws_manager.send_event_with_deduplication(
                     room, event
                 )
@@ -492,72 +557,79 @@ class RoleSQSConsumer:
         if not event_id:
             return
 
+        # FIX #3: Use consumer's dedicated DB session instead of creating new one
+        if not self._db_session:
+            logger.warning(
+                f"[{self.role.upper()}] No DB session available for updating delivery status"
+            )
+            return
+
         try:
-            # pyrefly: ignore [bad-context-manager]
-            async with AsyncSessionLocal() as db:
-                # Get the event to find target_rooms
-                from sqlalchemy import select
+            # Get the event to find target_rooms
+            from sqlalchemy import select
 
-                result = await db.execute(
-                    select(EventLog).where(EventLog.event_id == UUID(event_id))
+            result = await self._db_session.execute(
+                select(EventLog).where(EventLog.event_id == UUID(event_id))
+            )
+            event_log = result.scalar_one_or_none()
+
+            if not event_log:
+                logger.warning(
+                    f"[{self.role.upper()}] Event {event_id} not found in event_log"
                 )
-                event_log = result.scalar_one_or_none()
+                return
 
-                if not event_log:
-                    logger.warning(
-                        f"[{self.role.upper()}] Event {event_id} not found in event_log"
-                    )
-                    return
+            # Update delivered_to_sqs list
+            current_sqs_delivered = event_log.delivered_to_sqs or []
+            if f"{role}:sqs" not in current_sqs_delivered:
+                current_sqs_delivered.append(f"{role}:sqs")
 
-                # Update delivered_to_sqs list
-                current_sqs_delivered = event_log.delivered_to_sqs or []
-                if f"{role}:sqs" not in current_sqs_delivered:
-                    current_sqs_delivered.append(f"{role}:sqs")
+            # Update delivered_to_websocket if WebSocket delivery succeeded
+            current_ws_delivered = event_log.delivered_to_websocket or []
+            if ws_delivered:
+                # Add role-specific rooms that were delivered
+                target_rooms = event_log.target_rooms or []
+                for room in target_rooms:
+                    # Only add rooms that match this role
+                    room_lower = room.lower()
+                    if (
+                        (role == "customer" and ":customer" in room_lower)
+                        or (role == "driver" and ":driver" in room_lower)
+                        or (role == "admin" and room_lower.startswith("admin:"))
+                        or (
+                            role == "service_center"
+                            and room_lower.startswith("service_center:")
+                        )
+                        or (role == "company" and room_lower.startswith("company:"))
+                        or ":all" in room_lower
+                    ):
+                        if room not in current_ws_delivered:
+                            current_ws_delivered.append(room)
 
-                # Update delivered_to_websocket if WebSocket delivery succeeded
-                current_ws_delivered = event_log.delivered_to_websocket or []
-                if ws_delivered:
-                    # Add role-specific rooms that were delivered
-                    target_rooms = event_log.target_rooms or []
-                    for room in target_rooms:
-                        # Only add rooms that match this role
-                        room_lower = room.lower()
-                        if (
-                            (role == "customer" and ":customer" in room_lower)
-                            or (role == "driver" and ":driver" in room_lower)
-                            or (role == "admin" and room_lower.startswith("admin:"))
-                            or (
-                                role == "service_center"
-                                and room_lower.startswith("service_center:")
-                            )
-                            or (role == "company" and room_lower.startswith("company:"))
-                            or ":all" in room_lower
-                        ):
-                            if room not in current_ws_delivered:
-                                current_ws_delivered.append(room)
-
-                # Update both fields
-                stmt = (
-                    update(EventLog)
-                    .where(EventLog.event_id == UUID(event_id))
-                    .values(
-                        delivered_to_sqs=current_sqs_delivered,
-                        delivered_to_websocket=current_ws_delivered,
-                    )
+            # Update both fields
+            stmt = (
+                update(EventLog)
+                .where(EventLog.event_id == UUID(event_id))
+                .values(
+                    delivered_to_sqs=current_sqs_delivered,
+                    delivered_to_websocket=current_ws_delivered,
                 )
-                await db.execute(stmt)
-                await db.commit()
+            )
+            await self._db_session.execute(stmt)
+            await self._db_session.commit()
 
-                logger.debug(
-                    f"[{self.role.upper()}] Updated delivery status for event {event_id}: "
-                    f"ws_delivered={ws_delivered}, delivered_rooms={current_ws_delivered}"
-                )
+            logger.debug(
+                f"[{self.role.upper()}] Updated delivery status for event {event_id}: "
+                f"ws_delivered={ws_delivered}, delivered_rooms={current_ws_delivered}"
+            )
 
         except Exception as e:
             logger.error(
                 f"[{self.role.upper()}] Failed to update delivery status: {e}",
                 exc_info=True,
             )
+            # Rollback on error
+            await self._db_session.rollback()
 
     async def trigger_immediate_poll(self):
         """
@@ -573,6 +645,13 @@ class RoleSQSConsumer:
         4. For in-flight messages: wait and retry (they're locked by regular consumer)
         5. Process and deliver all received messages
         """
+        # Re-enable polling since a connection was just established
+        self._should_poll = True
+        self._consecutive_no_delivery = 0
+        logger.info(
+            f"[{self.role.upper()}] ✅ Polling re-enabled (WebSocket connection established)"
+        )
+
         if not self._sqs_client:
             logger.warning(
                 f"[{self.role.upper()}] Cannot trigger immediate poll - SQS client not available"
@@ -693,19 +772,20 @@ class RoleSQSConsumer:
             if in_flight_count > 0:
                 logger.info(
                     f"[{self.role.upper()}] Step 3: Found {in_flight_count} messages in-flight (locked by regular consumer) - "
-                    f"waiting for them to become available (should be quick - 2s timeout)..."
+                    f"waiting for them to become available (5-120s exponential backoff)..."
                 )
 
                 # Wait and retry to catch messages as regular consumer releases them
-                # Messages now use 2s visibility timeout, so they'll be available VERY quickly
-                max_retries = 5  # Reduced since messages timeout in 2s
+                # Messages use exponential backoff: 5s → 10s → 20s → 40s → 80s → 120s
+                # For quick reconnects (15s), first attempt uses 5s timeout
+                max_retries = 5
                 retry_delays = [
                     0.5,
                     1.0,
                     1.5,
                     2.0,
                     3.0,
-                ]  # Max ~8s total (messages timeout in 2s)
+                ]  # Max ~8s total wait time
 
                 for retry_num in range(max_retries):
                     await asyncio.sleep(retry_delays[retry_num])
