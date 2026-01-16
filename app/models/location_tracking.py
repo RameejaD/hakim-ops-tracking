@@ -2,7 +2,7 @@
 Real-time location tracking model for driver tracking during service delivery.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import DateTime, Index, DECIMAL, Boolean
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -90,14 +90,14 @@ class LocationUpdate(Base):
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=datetime.utcnow,
+        default=lambda: datetime.now(timezone.utc),
         index=True,
         comment="Location update timestamp",
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=datetime.utcnow,
+        default=lambda: datetime.now(timezone.utc),
         comment="Record creation timestamp",
     )
 

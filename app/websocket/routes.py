@@ -37,6 +37,8 @@ def get_user_role_from_token(token_payload: dict) -> str:
         return "service_center_manager"
     if "service_center_admin" in realm_roles:
         return "service_center_admin"
+    if "company_admin" in realm_roles or "company_manager" in realm_roles:
+        return "company"
 
     # Default to customer
     return "customer"

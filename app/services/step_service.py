@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
-
+import asyncio
 from sqlalchemy import select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -210,6 +210,10 @@ class StepService:
 
         # Publish step updated event for the first action step
         if first_action_step:
+            # Fetch company_id from booking
+            company_id = await self._get_booking_company_id(booking_id)
+            logger.info(f"Company ID for drive step event: {company_id}")
+
             await publish_event(
                 event_type=EventType.DRIVER_STEP_UPDATED,
                 booking_id=booking_id,
@@ -226,6 +230,7 @@ class StepService:
                     booking_id=booking_id,
                     event_type=EventType.DRIVER_STEP_UPDATED,
                     include_admin=True,
+                    company_id=company_id,
                 ),
             )
 
@@ -599,6 +604,10 @@ class StepService:
                 )
             else:
                 try:
+                    # Add a small delay before auto-starting next step to ensure
+                    # the completion event is fully processed and delivered
+                    await asyncio.sleep(0.2)
+
                     logger.info(
                         f"Auto-starting next step: {next_step.step_name} (order {next_step.step_order}) "
                         f"for booking {booking_id}"
@@ -958,6 +967,41 @@ class StepService:
         except Exception as e:
             logger.error(f"Failed to send driver en route SMS: {e}", exc_info=True)
 
+    async def _get_dispatch_id_for_booking(self, booking_id: UUID) -> Optional[UUID]:
+        """
+        Get the active dispatch_id for a booking.
+        Makes an HTTP request to booking-engagement service.
+        """
+        try:
+            import httpx
+            from app.core.config import settings
+
+            # Use the booking engagement base URL from config
+            base_url = getattr(
+                settings,
+                "BOOKING_ENGAGEMENT_BASE_URL",
+                "http://localhost:8001/bookings/v1",
+            )
+
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{base_url}/dispatches/booking/{booking_id}"
+                )
+
+                if response.status_code == 200:
+                    dispatches = response.json()
+                    # Find the active dispatch (ACCEPTED or IN_PROGRESS)
+                    for dispatch in dispatches:
+                        if dispatch.get("status") in ["ACCEPTED", "IN_PROGRESS"]:
+                            return UUID(dispatch["dispatch_id"])
+
+                logger.debug(f"No active dispatch found for booking {booking_id}")
+                return None
+
+        except Exception as e:
+            logger.warning(f"Failed to fetch dispatch_id for booking {booking_id}: {e}")
+            return None
+
     async def _publish_step_event(
         self,
         step: DriverStep,
@@ -981,7 +1025,25 @@ class StepService:
             include_admin=True,
             company_id=company_id,
         )
-        logger.info(f"Target rooms for step event: {target_rooms}")
+        logger.info(
+            f"Target rooms for step event: {target_rooms} (company_id={company_id}, booking_id={step.booking_id})"
+        )
+
+        # Verify company room is included if company_id exists
+        if company_id:
+            expected_company_room = f"company:{company_id}:bookings"
+            if expected_company_room not in target_rooms:
+                logger.error(
+                    f"❌ Company room missing from target_rooms! Expected: {expected_company_room}, "
+                    f"Got: {target_rooms}, company_id={company_id}"
+                )
+            else:
+                logger.info(
+                    f"✅ Company room verified in target_rooms: {expected_company_room}"
+                )
+
+        # Fetch dispatch_id from booking service
+        dispatch_id = await self._get_dispatch_id_for_booking(step.booking_id)
 
         await publish_event(
             event_type=EventType.DRIVER_STEP_UPDATED,
@@ -1004,6 +1066,7 @@ class StepService:
                 else False,
             },
             target_rooms=target_rooms,
+            dispatch_id=dispatch_id,
         )
         logger.info("✅ Step event published successfully")
 
@@ -1024,22 +1087,46 @@ class StepService:
 
                 if response.status_code == 200:
                     response_data = response.json()
+                    logger.debug(f"Raw response_data: {response_data}")
+
                     # Handle nested response structure {"data": {"company_id": "..."}}
                     data = response_data.get("data", response_data)
-                    company_id_str = data.get("company_id")
+                    company_id_value = data.get("company_id")
                     logger.info(
-                        f"Extracted company_id_str: {company_id_str} (type: {type(company_id_str)})"
+                        f"Extracted company_id_value: {company_id_value} (type: {type(company_id_value)})"
                     )
 
-                    if company_id_str and company_id_str != "None":
-                        company_id = UUID(company_id_str)
+                    # Handle different response formats:
+                    # 1. {"company_id": "uuid-string"} - string UUID
+                    # 2. {"company_id": None} - Python None (JSON null)
+                    # 3. {"company_id": "None"} - string "None" (should be treated as None)
+                    if company_id_value is None:
                         logger.info(
-                            f"✅ Found company_id for booking {booking_id}: {company_id}"
+                            f"No company_id for booking {booking_id} (non-B2B booking, got None)"
                         )
-                        return company_id
+                        return None
+                    elif isinstance(company_id_value, str):
+                        if company_id_value.lower() in ["none", "null", ""]:
+                            logger.info(
+                                f"No company_id for booking {booking_id} (got string '{company_id_value}')"
+                            )
+                            return None
+                        else:
+                            # Valid UUID string
+                            try:
+                                company_id = UUID(company_id_value)
+                                logger.info(
+                                    f"✅ Found company_id for booking {booking_id}: {company_id}"
+                                )
+                                return company_id
+                            except (ValueError, TypeError) as e:
+                                logger.warning(
+                                    f"Invalid company_id format: {company_id_value}, error: {e}"
+                                )
+                                return None
                     else:
-                        logger.info(
-                            f"No company_id for booking {booking_id} (non-B2B booking)"
+                        logger.warning(
+                            f"Unexpected company_id type: {type(company_id_value)}, value: {company_id_value}"
                         )
                         return None
                 else:

@@ -151,7 +151,9 @@ class EventPublisher:
         target_rooms: Optional[list[str]] = None,
     ) -> bool:
         """
-        Publish an event to SNS or Redis pub/sub.
+        Publish an event using triple-write strategy:
+        1. Enqueue for background processing (PostgreSQL + SNS)
+        2. Publish to Redis for real-time WebSocket delivery
 
         Args:
             event: The event to publish
@@ -184,12 +186,56 @@ class EventPublisher:
 
             message_json = json.dumps(message, cls=UUIDEncoder)
 
+            # =========================================================
+            # WRITE 1: Enqueue for Background Processing (DB + SNS)
+            # =========================================================
+            try:
+                from app.workers.event_persister import enqueue_event
+
+                event_payload = {
+                    "event_type": event.metadata.event_type,
+                    "event_data": {
+                        **event_data.get("data", {}),
+                        "event_id": str(
+                            event.metadata.event_id
+                        ),  # Include event_id for deduplication
+                    },
+                    "target_rooms": target_rooms or [],
+                    "booking_id": str(event.metadata.booking_id)
+                    if event.metadata.booking_id
+                    else None,
+                    "dispatch_id": str(event.metadata.dispatch_id)
+                    if event.metadata.dispatch_id
+                    else None,
+                    "actor_id": str(event.metadata.actor_id)
+                    if event.metadata.actor_id
+                    else None,
+                    "actor_role": event.metadata.actor_role,
+                    "enqueued_at": datetime.now(timezone.utc).isoformat(),
+                }
+
+                await enqueue_event(event_payload)
+                logger.info(
+                    f"📥 [1/2] Enqueued event for background processing: {event.metadata.event_type}"
+                )
+
+            except Exception as e:
+                logger.error(f"❌ [1/2] Failed to enqueue event: {e}", exc_info=True)
+                # Continue with Redis even if enqueue fails
+
+            # =========================================================
+            # WRITE 2: Publish to Redis (WebSocket real-time)
+            # =========================================================
             if settings.EVENTS_LOCAL_MODE:
                 # Use Redis pub/sub for local development
                 return await self._publish_to_redis(event, message_json, target_rooms)
             else:
-                # Use SNS for production
-                return await self._publish_to_sns(event, message_json)
+                # Use SNS for production (optional - can keep Redis only)
+                redis_result = await self._publish_to_redis(
+                    event, message_json, target_rooms
+                )
+                # SNS is now handled by background worker, so just return Redis result
+                return redis_result
 
         except Exception as e:
             logger.error(f"Failed to publish event: {e}", exc_info=True)
@@ -286,6 +332,7 @@ async def publish_event(
     actor_role: ActorRole,
     data: dict,
     target_rooms: Optional[list[str]] = None,
+    dispatch_id: Optional[UUID] = None,
     synced_from_offline: bool = False,
     original_timestamp: Optional[datetime] = None,
 ) -> bool:
@@ -299,6 +346,7 @@ async def publish_event(
         actor_role: Role of the actor
         data: Event-specific data payload
         target_rooms: Optional WebSocket rooms to target
+        dispatch_id: Optional related dispatch ID
         synced_from_offline: Whether this is an offline sync
         original_timestamp: Original timestamp if offline sync
 
@@ -321,6 +369,7 @@ async def publish_event(
         actor_id=actor_id,
         actor_role=actor_role,
         booking_id=booking_id,
+        dispatch_id=dispatch_id,
         synced_from_offline=synced_from_offline,
         original_timestamp=original_timestamp,
     )
@@ -335,6 +384,34 @@ async def publish_event(
     # Publish
     publisher = get_publisher()
     return await publisher.publish(event, target_rooms)
+
+
+async def _get_driver_id_for_booking(booking_id: UUID) -> Optional[UUID]:
+    """
+    Get the driver's personnel ID for a booking by fetching the active dispatch.
+
+    Returns:
+        Personnel ID (UUID) if found, None otherwise
+    """
+    try:
+        import httpx
+        from app.core.config import settings
+
+        base_url = getattr(
+            settings,
+            "BOOKING_ENGAGEMENT_BASE_URL",
+            "http://localhost:8001/bookings/v1",
+        )
+
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"{base_url}/dispatches/booking/{booking_id}")
+            if response.status_code == 200:
+                dispatch = response.json()
+                driver_id = dispatch.get("driver_id")
+                return UUID(driver_id) if driver_id else None
+    except Exception as e:
+        logger.debug(f"Could not fetch driver_id for booking {booking_id}: {e}")
+    return None
 
 
 async def determine_target_rooms(
@@ -357,6 +434,20 @@ async def determine_target_rooms(
     """
     rooms = []
 
+    # For driver events, try to get driver's personnel ID to send to their personal room
+    driver_id = None
+    driver_event_types = [
+        EventType.DRIVER_STEP_UPDATED,
+        EventType.DISPATCH_CREATED,
+        EventType.DISPATCH_ACCEPTED,
+        EventType.QUOTATION_APPROVED,
+        EventType.QUOTATION_REVISION_REQUESTED,
+        EventType.APPROVAL_PRICE_RESPONSE,
+        EventType.APPROVAL_RESPONSE,
+    ]
+    if event_type in driver_event_types:
+        driver_id = await _get_driver_id_for_booking(booking_id)
+
     # Per-booking rooms based on event types
     # Events that go to all parties (customer + driver)
     if event_type in [
@@ -377,6 +468,8 @@ async def determine_target_rooms(
     elif event_type == EventType.DRIVER_STEP_UPDATED:
         rooms.append(f"booking:{booking_id}:customer")
         rooms.append(f"booking:{booking_id}:driver")
+        if driver_id:
+            rooms.append(f"driver:{driver_id}")  # Also send to driver's personal room
 
     # Events for customer only
     elif event_type in [
@@ -401,6 +494,8 @@ async def determine_target_rooms(
     ]:
         # Driver-specific events
         rooms.append(f"booking:{booking_id}:driver")
+        if driver_id:
+            rooms.append(f"driver:{driver_id}")  # Also send to driver's personal room
 
     # Admin-only events (exceptions, issues)
     elif event_type in [
@@ -431,9 +526,8 @@ async def determine_target_rooms(
         elif event_type.value.startswith("approval."):
             rooms.append("admin:dashboard:approvals")
         elif event_type.value.startswith("driver."):
-            # Driver events go to both dashboards
+            # Driver events go to bookings dashboard only (avoid duplicates)
             rooms.append("admin:dashboard:bookings")  # Admin monitors booking progress
-            rooms.append("admin:dashboard:drivers")  # Admin monitors driver activity
         elif event_type.value.startswith("payment."):
             rooms.append(
                 "admin:dashboard:bookings"
@@ -449,6 +543,17 @@ async def determine_target_rooms(
 
     # Company room for B2B bookings
     if company_id:
-        rooms.append(f"company:{company_id}:bookings")
+        company_room = f"company:{company_id}:bookings"
+        rooms.append(company_room)
+        logger.info(
+            f"✅ Added company room to target_rooms: {company_room} (event_type={event_type.value}, booking_id={booking_id})"
+        )
+    else:
+        logger.debug(
+            f"No company_id provided, skipping company room (event_type={event_type.value}, booking_id={booking_id})"
+        )
 
+    logger.info(
+        f"Final target_rooms for {event_type.value}: {rooms} (company_id={company_id})"
+    )
     return rooms

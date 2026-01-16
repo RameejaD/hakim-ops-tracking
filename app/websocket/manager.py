@@ -24,7 +24,7 @@ class ConnectionInfo:
     websocket: WebSocket
     user_id: UUID
     user_role: str  # customer, driver, technician, admin
-    connected_at: datetime = field(default_factory=datetime.utcnow)
+    connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     rooms: set[str] = field(default_factory=set)
     metadata: dict = field(default_factory=dict)
 
@@ -126,6 +126,36 @@ class WebSocketManager:
             },
         )
 
+        # Trigger immediate SQS poll for fast reconnection delivery
+        # This ensures events queued while user was offline are delivered immediately
+        # Bypasses VisibilityTimeout cycle for instant delivery
+        try:
+            from app.consumers.role_sqs_consumer import trigger_immediate_poll_for_role
+
+            # Map JWT role to SQS consumer role
+            # JWT roles: customer, driver, admin, service_center_admin, company_admin
+            # Consumer roles: customer, driver, admin, service_center, company
+            role_mapping = {
+                "service_center_admin": "service_center",
+                "company_admin": "company",
+                # Other roles map directly
+                "customer": "customer",
+                "driver": "driver",
+                "admin": "admin",
+            }
+            consumer_role = role_mapping.get(user_role, user_role)
+
+            # Trigger in background to not block connection
+            asyncio.create_task(trigger_immediate_poll_for_role(consumer_role))
+            logger.info(
+                f"⚡ Triggered immediate SQS poll for consumer_role={consumer_role} (user_role={user_role}, user_id={user_id}) to deliver pending events"
+            )
+        except Exception as e:
+            logger.warning(
+                f"Failed to trigger immediate SQS poll for role={user_role}: {e}",
+                exc_info=True,
+            )
+
         return conn_info
 
     async def disconnect(self, connection_id: str) -> None:
@@ -154,6 +184,27 @@ class WebSocketManager:
 
             # Remove connection
             del self._connections[connection_id]
+
+            # NEW: If driver disconnects, publish reconnection event
+            if conn_info.user_role == "driver":
+                try:
+                    from app.events.driver_reconnect import (
+                        publish_driver_reconnect_event,
+                    )
+
+                    # Publish in background to not block disconnect
+                    asyncio.create_task(
+                        publish_driver_reconnect_event(
+                            driver_id=conn_info.user_id, reason="socket_disconnect"
+                        )
+                    )
+                    logger.info(
+                        f"Published driver reconnection event for driver {conn_info.user_id}"
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to publish driver reconnect event: {e}", exc_info=True
+                    )
 
         logger.info(f"WebSocket disconnected: connection_id={connection_id}")
 
@@ -184,7 +235,9 @@ class WebSocketManager:
         self._rooms[room].add(connection_id)
         conn_info.rooms.add(room)
 
-        logger.debug(f"Connection {connection_id} joined room {room}")
+        logger.info(
+            f"🔗 Connection {connection_id} joined room '{room}' - Total rooms now: {len(self._rooms)}, Total connections in this room: {len(self._rooms[room])}, manager_id={id(self)}"
+        )
 
     async def leave_room(self, connection_id: str, room: str) -> bool:
         """
@@ -485,38 +538,40 @@ class WebSocketManager:
                 )
         return self._redis_client
 
-    async def _is_event_already_sent_globally(self, event_id: str) -> bool:
+    async def _is_event_already_sent_to_room(self, event_id: str, room: str) -> bool:
         """
-        Check if an event has already been sent globally (across all instances).
+        Check if an event has already been sent to a specific room (across all instances).
         Uses Redis with TTL for cross-instance deduplication.
 
         Args:
             event_id: Unique event identifier
+            room: Room name
 
         Returns:
-            True if event was already sent, False otherwise
+            True if event was already sent to this room, False otherwise
         """
         try:
             redis_client = await self._get_redis_client()
             if redis_client is None:
-                # If Redis is unavailable, skip global dedup (fail open)
+                # If Redis is unavailable, skip dedup (fail open)
                 return False
 
-            redis_key = f"event:sent:{event_id}"
+            redis_key = f"event:sent:{event_id}:{room}"
 
             # Check if key exists
             exists = await redis_client.exists(redis_key)
             if exists:
-                logger.debug(f"Event {event_id} already sent globally (found in Redis)")
+                logger.debug(
+                    f"Event {event_id} already sent to room {room} (found in Redis)"
+                )
                 return True
 
-            # Mark as sent with 1 hour TTL
-            await redis_client.setex(redis_key, 3600, "1")
+            # Don't mark as sent yet - only mark after successful delivery
             return False
 
         except Exception as e:
             logger.warning(
-                f"Redis deduplication check failed for event {event_id}: {e}"
+                f"Redis deduplication check failed for event {event_id} in room {room}: {e}"
             )
             # Fail open - allow event if Redis check fails
             return False
@@ -544,11 +599,16 @@ class WebSocketManager:
         # Mark as sent to this connection
         self._sent_events[connection_id].add(event_id)
 
-        # Limit set size to prevent memory leaks (keep last 1000 events per connection)
-        if len(self._sent_events[connection_id]) > 1000:
-            # Remove oldest events (convert to list, remove first 100)
+        # FIX #1: Limit set size to prevent memory leaks (keep last 500 events per connection)
+        # Reduced from 1000 to 500 and cleanup more aggressively
+        if len(self._sent_events[connection_id]) > 500:
+            # Remove oldest 250 events (50% cleanup)
             events_list = list(self._sent_events[connection_id])
-            self._sent_events[connection_id] = set(events_list[100:])
+            self._sent_events[connection_id] = set(events_list[250:])
+            logger.debug(
+                f"Cleaned up event deduplication cache for connection {connection_id}: "
+                f"kept last 250 events"
+            )
 
         return False
 
@@ -583,16 +643,24 @@ class WebSocketManager:
 
         event_id_str = str(event_id)
 
-        # Global deduplication check (Redis)
-        if await self._is_event_already_sent_globally(event_id_str):
+        logger.info(
+            f"🔍 Checking event deduplication: event_id={event_id_str}, room={room}, manager_id={id(self)}"
+        )
+
+        # Per-room deduplication check (Redis)
+        if await self._is_event_already_sent_to_room(event_id_str, room):
             logger.info(
-                f"Skipping duplicate event {event_id_str} (already sent globally)"
+                f"⚠️ Skipping duplicate event {event_id_str} (already sent to room {room})"
             )
             return 0
 
         # Send to connections in room with connection-level deduplication
         exclude_connections = exclude_connections or set()
         connection_ids = self._rooms.get(room, set()).copy()
+
+        logger.info(
+            f"🔍 send_event_with_deduplication: room={room}, event_id={event_id_str}, connections_in_room={len(connection_ids)}, all_rooms={list(self._rooms.keys())}"
+        )
 
         sent_count = 0
         failed_connections = []
@@ -617,7 +685,30 @@ class WebSocketManager:
         logger.debug(
             f"Broadcast event {event_id_str} to room {room}: sent={sent_count}, failed={len(failed_connections)}"
         )
+
+        # Mark as sent to this room only if successfully delivered to at least one connection
+        if sent_count > 0:
+            try:
+                redis_client = await self._get_redis_client()
+                if redis_client:
+                    redis_key = f"event:sent:{event_id_str}:{room}"
+                    await redis_client.setex(redis_key, 3600, "1")
+                    logger.debug(f"Marked event {event_id_str} as sent to room {room}")
+            except Exception as e:
+                logger.warning(f"Failed to mark event as sent to room {room}: {e}")
+
         return sent_count
+
+    def has_connections(self, room: str) -> bool:
+        """
+        Check if a room currently has any active connections.
+
+        Args:
+            room: Room name
+        Returns:
+            True if at least one connection is in the room, otherwise False.
+        """
+        return bool(self._rooms.get(room))
 
     async def send_event_to_rooms_with_deduplication(
         self,
@@ -650,14 +741,7 @@ class WebSocketManager:
 
         event_id_str = str(event_id)
 
-        # Global deduplication check (Redis)
-        if await self._is_event_already_sent_globally(event_id_str):
-            logger.info(
-                f"Skipping duplicate event {event_id_str} (already sent globally)"
-            )
-            return 0
-
-        # Collect all unique connection IDs across rooms
+        # Collect all unique connection IDs across rooms (no global dedup needed - handled per-connection)
         exclude_connections = exclude_connections or set()
         all_connection_ids: set[str] = set()
         for room in rooms:
@@ -712,4 +796,7 @@ def get_websocket_manager() -> WebSocketManager:
     global _manager
     if _manager is None:
         _manager = WebSocketManager()
+        logger.info(f"🆕 Created NEW WebSocket manager instance: id={id(_manager)}")
+    else:
+        logger.debug(f"♻️ Returning existing WebSocket manager: id={id(_manager)}")
     return _manager
