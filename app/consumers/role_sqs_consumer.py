@@ -860,7 +860,7 @@ class RoleSQSConsumer:
 
                     logger.debug(
                         f"[{self.role.upper()}] Retry {retry_num + 1}/{max_retries}: No messages yet "
-                        f"(waited {sum(retry_delays[:retry_num+1])}s total)"
+                        f"(waited {sum(retry_delays[: retry_num + 1])}s total)"
                     )
 
                 logger.info(
