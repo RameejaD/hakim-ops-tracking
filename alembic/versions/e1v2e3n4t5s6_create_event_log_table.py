@@ -21,6 +21,28 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     """Create event_log table for persistent event storage."""
 
+    # Check if table already exists (idempotent migration for shared database)
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    existing_tables = inspector.get_table_names()
+
+    if 'event_log' in existing_tables:
+        # Table already exists (likely created by booking-engagement service)
+        # Just ensure indexes exist
+        existing_indexes = [idx['name'] for idx in inspector.get_indexes('event_log')]
+
+        if 'idx_event_log_booking_created' not in existing_indexes:
+            op.create_index('idx_event_log_booking_created', 'event_log', ['booking_id', 'created_at'], unique=False)
+        if 'idx_event_log_type_created' not in existing_indexes:
+            op.create_index('idx_event_log_type_created', 'event_log', ['event_type', 'created_at'], unique=False)
+        if 'idx_event_log_actor_created' not in existing_indexes:
+            op.create_index('idx_event_log_actor_created', 'event_log', ['actor_id', 'created_at'], unique=False)
+        if 'idx_event_log_dispatch' not in existing_indexes:
+            op.create_index('idx_event_log_dispatch', 'event_log', ['dispatch_id', 'created_at'], unique=False)
+        if 'idx_event_log_dedup' not in existing_indexes:
+            op.create_index('idx_event_log_dedup', 'event_log', ['deduplication_id'], unique=True, postgresql_where=sa.text('deduplication_id IS NOT NULL'))
+        return
+
     # Create event_log table
     op.create_table(
         'event_log',
@@ -67,9 +89,28 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Drop event_log table."""
-    op.drop_index('idx_event_log_dedup', table_name='event_log')
-    op.drop_index('idx_event_log_dispatch', table_name='event_log')
-    op.drop_index('idx_event_log_actor_created', table_name='event_log')
-    op.drop_index('idx_event_log_type_created', table_name='event_log')
-    op.drop_index('idx_event_log_booking_created', table_name='event_log')
-    op.drop_table('event_log')
+    # Check if table exists before dropping (idempotent)
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    existing_tables = inspector.get_table_names()
+
+    if 'event_log' not in existing_tables:
+        return
+
+    # Drop indexes if they exist
+    existing_indexes = [idx['name'] for idx in inspector.get_indexes('event_log')]
+
+    if 'idx_event_log_dedup' in existing_indexes:
+        op.drop_index('idx_event_log_dedup', table_name='event_log')
+    if 'idx_event_log_dispatch' in existing_indexes:
+        op.drop_index('idx_event_log_dispatch', table_name='event_log')
+    if 'idx_event_log_actor_created' in existing_indexes:
+        op.drop_index('idx_event_log_actor_created', table_name='event_log')
+    if 'idx_event_log_type_created' in existing_indexes:
+        op.drop_index('idx_event_log_type_created', table_name='event_log')
+    if 'idx_event_log_booking_created' in existing_indexes:
+        op.drop_index('idx_event_log_booking_created', table_name='event_log')
+
+    # Note: We don't drop the table in downgrade if it was created by another service
+    # Only drop if this service created it (which we can't determine, so we skip table drop)
+    # op.drop_table('event_log')
