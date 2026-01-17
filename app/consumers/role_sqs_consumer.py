@@ -59,6 +59,7 @@ class RoleSQSConsumer:
             True  # Start polling by default (will disable after consecutive failures)
         )
         self._consecutive_no_delivery = 0  # Track consecutive failed deliveries
+        self._region: Optional[str] = None  # Will be set when consumer starts
         logger.info(
             f"[{self.role.upper()}] Initialized SQS consumer for queue: {queue_url}"
         )
@@ -76,9 +77,34 @@ class RoleSQSConsumer:
             # pyrefly: ignore [bad-assignment]
             self._db_session = db_session
 
+            # Use AWS_SQS_REGION or AWS_REGION, fallback to extracting from queue URL
+            region = (
+                settings.AWS_SQS_REGION
+                or settings.AWS_REGION
+                or settings.AWS_SNS_REGION
+            )
+            # If still no region, try to extract from queue URL
+            if not region and self.queue_url:
+                # Extract region from queue URL: https://sqs.REGION.amazonaws.com/...
+                try:
+                    parts = self.queue_url.split("sqs.")[1].split(".amazonaws.com")[0]
+                    if parts:
+                        region = parts
+                except (IndexError, AttributeError):
+                    pass
+
+            if not region:
+                region = "me-central-1"  # Default fallback
+
+            self._region = region  # Store for error logging
+
+            logger.info(
+                f"[{self.role.upper()}] Using AWS region: {self._region} for queue: {self.queue_url}"
+            )
+
             async with self.session.client(
                 "sqs",
-                region_name=settings.AWS_SNS_REGION,
+                region_name=self._region,
             ) as sqs_client:
                 self._sqs_client = sqs_client  # Store for immediate poll
                 logger.info(
@@ -179,7 +205,12 @@ class RoleSQSConsumer:
                 self._consecutive_no_delivery = 0  # Reset counter
 
         except ClientError as e:
-            logger.error(f"[{self.role.upper()}] SQS receive error: {e}")
+            error_code = e.response.get("Error", {}).get("Code", "Unknown")
+            error_msg = e.response.get("Error", {}).get("Message", str(e))
+            logger.error(
+                f"[{self.role.upper()}] SQS receive error: {error_code} - {error_msg} "
+                f"(Queue: {self.queue_url}, Region: {self._region or 'unknown'})"
+            )
         except Exception as e:
             logger.error(
                 f"[{self.role.upper()}] Unexpected error polling: {e}",
