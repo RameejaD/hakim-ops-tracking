@@ -25,7 +25,13 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 # AWS Region for offline deployment (from settings)
-AWS_REGION = settings.AWS_SNS_REGION
+# Support multiple environment variable names for flexibility
+AWS_REGION = (
+    settings.AWS_REGION
+    or settings.AWS_SQS_REGION
+    or settings.AWS_SNS_REGION
+    or "me-central-1"  # Default fallback
+)
 
 # SNS Topic name (from settings)
 SNS_TOPIC_BOOKING_EVENTS = settings.AWS_SNS_TOPIC_NAME

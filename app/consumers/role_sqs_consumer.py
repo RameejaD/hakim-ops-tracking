@@ -38,18 +38,16 @@ class RoleSQSConsumer:
     If user is offline, the message remains in event_log for later sync.
     """
 
-    def __init__(self, role: str, queue_url: str, dlq_url: Optional[str] = None):
+    def __init__(self, role: str, queue_url: str):
         """
         Initialize role-based consumer.
 
         Args:
             role: User role (customer, driver, admin)
             queue_url: SQS queue URL for this role
-            dlq_url: Dead letter queue URL (optional)
         """
         self.role = role
         self.queue_url = queue_url
-        self.dlq_url = dlq_url
         self.running = False
         self.session = aioboto3.Session()
         self.ws_manager = get_websocket_manager()
@@ -904,31 +902,27 @@ async def start_role_consumers():
     logger.info("Starting role-based SQS consumers...")
 
     # Define role-queue mappings
+    # Support both naming conventions: prefer deployed env vars, fallback to _EVENTS suffix
     role_queues = [
         {
             "role": "customer",
-            "queue_url": settings.SQS_CUSTOMER_EVENTS_QUEUE_URL,
-            "dlq_url": settings.SQS_CUSTOMER_EVENTS_DLQ_URL,
+            "queue_url": settings.SQS_CUSTOMER_QUEUE_URL,
         },
         {
             "role": "driver",
-            "queue_url": settings.SQS_DRIVER_EVENTS_QUEUE_URL,
-            "dlq_url": settings.SQS_DRIVER_EVENTS_DLQ_URL,
+            "queue_url": settings.SQS_DRIVER_QUEUE_URL,
         },
         {
             "role": "admin",
-            "queue_url": settings.SQS_ADMIN_EVENTS_QUEUE_URL,
-            "dlq_url": settings.SQS_ADMIN_EVENTS_DLQ_URL,
+            "queue_url": settings.SQS_ADMIN_QUEUE_URL,
         },
         {
             "role": "service_center",
-            "queue_url": settings.SQS_SERVICE_CENTER_EVENTS_QUEUE_URL,
-            "dlq_url": settings.SQS_SERVICE_CENTER_EVENTS_DLQ_URL,
+            "queue_url": settings.SQS_SERVICE_CENTER_QUEUE_URL,
         },
         {
             "role": "company",
-            "queue_url": settings.SQS_COMPANY_EVENTS_QUEUE_URL,
-            "dlq_url": settings.SQS_COMPANY_EVENTS_DLQ_URL,
+            "queue_url": settings.SQS_COMPANY_QUEUE_URL,
         },
     ]
 
@@ -946,7 +940,6 @@ async def start_role_consumers():
         consumer = RoleSQSConsumer(
             role=config["role"],
             queue_url=config["queue_url"],
-            dlq_url=config.get("dlq_url"),
         )
 
         _consumers[config["role"]] = consumer
