@@ -16,6 +16,7 @@ from app.models.driver_steps import (
     StepStatus,
     get_steps_for_service,
 )
+from app.models.approvals import ApprovalRequest, ApprovalStatus, ApprovalType
 from app.events import (
     EventType,
     ActorRole,
@@ -395,6 +396,48 @@ class StepService:
                     f"(service type may not include body checking)"
                 )
 
+            # For valet bookings: Check if inspection approval was rejected
+            # If inspection approval is rejected, driver cannot start fix_car step
+            inspect_car_step = await self.db.execute(
+                select(DriverStep).where(
+                    and_(
+                        DriverStep.booking_id == booking_id,
+                        DriverStep.step_name == "inspect_car",
+                    )
+                )
+            )
+            inspect_car = inspect_car_step.scalars().first()
+
+            if inspect_car:
+                # This is a valet booking with inspection step
+                # Check if there's a rejected price approval
+                approval_result = await self.db.execute(
+                    select(ApprovalRequest)
+                    .where(
+                        and_(
+                            ApprovalRequest.booking_id == booking_id,
+                            ApprovalRequest.approval_type.in_(
+                                [
+                                    ApprovalType.PRICE_DECLARATION.value,
+                                    ApprovalType.ADDITIONAL_PRICE.value,
+                                ]
+                            ),
+                            ApprovalRequest.status == ApprovalStatus.REJECTED.value,
+                        )
+                    )
+                    .order_by(ApprovalRequest.created_at.desc())
+                )
+                rejected_approval = approval_result.scalars().first()
+
+                if rejected_approval:
+                    logger.warning(
+                        f"Cannot start fix_car step: inspection approval was rejected for booking {booking_id}"
+                    )
+                    raise ValueError(
+                        "Cannot start fix_car step: customer rejected the service pricing. "
+                        "The fix car step is skipped for this booking."
+                    )
+
         # Ensure previous steps are completed
         previous_steps = await self.db.execute(
             select(DriverStep).where(
@@ -642,9 +685,10 @@ class StepService:
             )
             all_steps_list = all_steps.scalars().all()
 
-            # Check if all steps are completed
+            # Check if all steps are completed or skipped
             all_completed = all(
-                s.status == StepStatus.COMPLETED.value for s in all_steps_list
+                s.status in (StepStatus.COMPLETED.value, StepStatus.SKIPPED.value)
+                for s in all_steps_list
             )
 
             if all_completed:
