@@ -24,13 +24,15 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info("Application starting up", version="0.1.0")
 
-    # Start Redis pub/sub listener for local development only
-    if settings.EVENTS_LOCAL_MODE:
-        try:
-            await start_redis_listener()
-            logger.info("Redis pub/sub listener started (local mode)")
-        except Exception as e:
-            logger.warning(f"Failed to start Redis listener: {e}")
+    # Start Redis pub/sub listener for real-time WebSocket delivery
+    # This should ALWAYS run regardless of EVENTS_LOCAL_MODE
+    try:
+        await start_redis_listener()
+        logger.info(
+            "✅ Redis pub/sub listener started for real-time WebSocket delivery"
+        )
+    except Exception as e:
+        logger.warning(f"Failed to start Redis listener: {e}")
 
     # Start role-based SQS consumers for guaranteed delivery (production only)
     # NOTE: Main SQS consumer (hakim-events-main) has been removed in favor of role-based consumers
@@ -162,12 +164,11 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Error stopping role-based SQS consumers: {e}")
 
-    # Stop Redis pub/sub listener (local mode only)
-    if settings.EVENTS_LOCAL_MODE:
-        try:
-            await stop_redis_listener()
-        except Exception as e:
-            logger.warning(f"Error stopping Redis listener: {e}")
+    # Stop Redis pub/sub listener
+    try:
+        await stop_redis_listener()
+    except Exception as e:
+        logger.warning(f"Error stopping Redis listener: {e}")
 
 
 # OpenAPI tags for better documentation organization

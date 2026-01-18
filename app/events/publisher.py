@@ -248,15 +248,29 @@ class EventPublisher:
         target_rooms: Optional[list[str]] = None,
     ) -> bool:
         """Publish event to Redis pub/sub."""
+        import time
+
+        start_time = time.perf_counter()
+
         try:
+            redis_connect_start = time.perf_counter()
             client = await get_redis_client()
+            redis_connect_time = (time.perf_counter() - redis_connect_start) * 1000
 
             # Publish once to booking-specific channel with target_rooms
             # The Redis subscriber will distribute to all target rooms (no duplication)
             channel = f"events:booking:{event.metadata.booking_id}"
+
+            publish_start = time.perf_counter()
             receivers = await client.publish(channel, message_json)
-            logger.debug(
-                f"Published {event.metadata.event_type} to '{channel}' with {len(target_rooms or [])} target rooms: {receivers} receivers"
+            publish_time = (time.perf_counter() - publish_start) * 1000
+
+            total_time = (time.perf_counter() - start_time) * 1000
+
+            logger.info(
+                f"📡 [2/2] Redis pub/sub: {event.metadata.event_type} → '{channel}' | "
+                f"Connect: {redis_connect_time:.2f}ms, Publish: {publish_time:.2f}ms, "
+                f"Total: {total_time:.2f}ms | Receivers: {receivers}, Target rooms: {len(target_rooms or [])}"
             )
             return True
 

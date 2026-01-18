@@ -344,28 +344,48 @@ class WebSocketManager:
         Returns:
             Number of unique connections message was sent to
         """
+        import time
+
+        start_time = time.perf_counter()
+
         exclude_connections = exclude_connections or set()
 
         # Collect all unique connection IDs across rooms
+        collect_start = time.perf_counter()
         all_connection_ids: set[str] = set()
         for room in rooms:
             all_connection_ids.update(self._rooms.get(room, set()))
 
         # Remove excluded connections
         all_connection_ids -= exclude_connections
+        collect_time = (time.perf_counter() - collect_start) * 1000
 
         sent_count = 0
         failed_connections = []
 
+        send_start = time.perf_counter()
         for connection_id in all_connection_ids:
             if await self.send_to_connection(connection_id, message):
                 sent_count += 1
             else:
                 failed_connections.append(connection_id)
+        send_time = (time.perf_counter() - send_start) * 1000
 
         # Clean up failed connections
+        cleanup_start = time.perf_counter()
         for conn_id in failed_connections:
             asyncio.create_task(self.disconnect(conn_id))
+        cleanup_time = (time.perf_counter() - cleanup_start) * 1000
+
+        total_time = (time.perf_counter() - start_time) * 1000
+
+        logger.debug(
+            f"send_to_rooms timing: collect={collect_time:.2f}ms, "
+            f"send={send_time:.2f}ms, cleanup={cleanup_time:.2f}ms, "
+            f"total={total_time:.2f}ms | "
+            f"rooms={len(rooms)}, connections={len(all_connection_ids)}, "
+            f"sent={sent_count}, failed={len(failed_connections)}"
+        )
 
         return sent_count
 
@@ -550,8 +570,15 @@ class WebSocketManager:
         Returns:
             True if event was already sent to this room, False otherwise
         """
+        import time
+
+        start_time = time.perf_counter()
+
         try:
+            redis_get_start = time.perf_counter()
             redis_client = await self._get_redis_client()
+            redis_get_time = (time.perf_counter() - redis_get_start) * 1000
+
             if redis_client is None:
                 # If Redis is unavailable, skip dedup (fail open)
                 return False
@@ -559,12 +586,25 @@ class WebSocketManager:
             redis_key = f"event:sent:{event_id}:{room}"
 
             # Check if key exists
+            exists_start = time.perf_counter()
             exists = await redis_client.exists(redis_key)
+            exists_time = (time.perf_counter() - exists_start) * 1000
+
+            total_time = (time.perf_counter() - start_time) * 1000
+
             if exists:
                 logger.debug(
-                    f"Event {event_id} already sent to room {room} (found in Redis)"
+                    f"Event {event_id} already sent to room {room} (found in Redis) | "
+                    f"Redis get: {redis_get_time:.2f}ms, Exists check: {exists_time:.2f}ms, "
+                    f"Total: {total_time:.2f}ms"
                 )
                 return True
+
+            logger.debug(
+                f"Event {event_id} dedup check for room {room}: NOT sent yet | "
+                f"Redis get: {redis_get_time:.2f}ms, Exists check: {exists_time:.2f}ms, "
+                f"Total: {total_time:.2f}ms"
+            )
 
             # Don't mark as sent yet - only mark after successful delivery
             return False
