@@ -45,14 +45,20 @@ async def lifespan(app: FastAPI):
 
     # Start driver reconnection consumer (production only)
     if not settings.EVENTS_LOCAL_MODE:
+        # Derive DLQ URL from driver queue URL
+        driver_dlq_url = ""
+        if settings.SQS_DRIVER_QUEUE_URL:
+            parts = settings.SQS_DRIVER_QUEUE_URL.rsplit("/", 1)
+            if len(parts) == 2:
+                driver_dlq_url = f"{parts[0]}/{parts[1]}-dlq"
+
         logger.info(
             f"\n{'=' * 80}\n"
-            f"🔧 SQS CONSUMER CONFIGURATION\n"
+            f"🔧 DRIVER RECONNECTION CONSUMER CONFIGURATION\n"
             f"{'=' * 80}\n"
-            f"Mode:                 {'LOCAL (SQS Disabled)' if settings.EVENTS_LOCAL_MODE else 'PRODUCTION (SQS Enabled)'}\n"
+            f"Mode:                 {'LOCAL (Disabled)' if settings.EVENTS_LOCAL_MODE else 'PRODUCTION (Enabled)'}\n"
             f"Driver Queue URL:     {settings.SQS_DRIVER_QUEUE_URL or 'Not configured'}\n"
-            f"DLQ URL:             {settings.AWS_SQS_DLQ_URL or 'Not configured'}\n"
-            f"Region:              {settings.AWS_SNS_REGION}\n"
+            f"Driver DLQ URL:      {driver_dlq_url or 'Not configured (auto-derived)'}\n"
             f"{'=' * 80}"
         )
 
@@ -63,16 +69,17 @@ async def lifespan(app: FastAPI):
 
             await start_driver_reconnect_consumer()
 
-            # Start DLQ handler if DLQ URL is configured
-            if settings.AWS_SQS_DLQ_URL:
+            # Start DLQ handler if driver queue URL is configured
+            if driver_dlq_url:
                 from app.consumers.dlq_handler import start_dlq_handler
 
-                await start_dlq_handler(settings.AWS_SQS_DLQ_URL)
+                await start_dlq_handler(driver_dlq_url)
+                logger.info("Driver DLQ handler started")
         except Exception as e:
             logger.error(
-                f"\n❌ FAILED TO START SQS CONSUMERS\n"
+                f"\n❌ FAILED TO START DRIVER RECONNECTION CONSUMER\n"
                 f"   Error: {e}\n"
-                f"   The service will continue running but SQS message processing is disabled.\n",
+                f"   The service will continue running but driver reconnection processing is disabled.\n",
                 exc_info=True,
             )
 

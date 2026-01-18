@@ -62,7 +62,6 @@ class Settings(BaseSettings):
     AWS_SNS_TOPIC_NAME: str = "hakim-booking-events"
     AWS_SNS_REGION: str = "me-central-1"
     AWS_SQS_QUEUE_URL: str = ""
-    AWS_SQS_DLQ_URL: str = ""
 
     model_config = SettingsConfigDict(
         env_file=env_path,
