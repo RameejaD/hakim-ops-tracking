@@ -46,14 +46,14 @@ async def lifespan(app: FastAPI):
     # Start driver reconnection consumer (production only)
     if not settings.EVENTS_LOCAL_MODE:
         logger.info(
-            f"\n{'='*80}\n"
+            f"\n{'=' * 80}\n"
             f"🔧 SQS CONSUMER CONFIGURATION\n"
-            f"{'='*80}\n"
+            f"{'=' * 80}\n"
             f"Mode:                 {'LOCAL (SQS Disabled)' if settings.EVENTS_LOCAL_MODE else 'PRODUCTION (SQS Enabled)'}\n"
             f"Driver Queue URL:     {settings.SQS_DRIVER_QUEUE_URL or 'Not configured'}\n"
             f"DLQ URL:             {settings.AWS_SQS_DLQ_URL or 'Not configured'}\n"
             f"Region:              {settings.AWS_SNS_REGION}\n"
-            f"{'='*80}"
+            f"{'=' * 80}"
         )
 
         try:

@@ -122,9 +122,9 @@ class DriverReconnectConsumer:
             ]:
                 if not self._queue_unavailable_logged:
                     logger.error(
-                        f"\n{'='*80}\n"
+                        f"\n{'=' * 80}\n"
                         f"❌ SQS QUEUE ERROR - ACTION REQUIRED FOR DEVOPS\n"
-                        f"{'='*80}\n"
+                        f"{'=' * 80}\n"
                         f"Queue Name:    {queue_name}\n"
                         f"Queue URL:     {self.queue_url}\n"
                         f"Error Code:    {error_code}\n"
@@ -133,7 +133,7 @@ class DriverReconnectConsumer:
                         f"AWS Account:   {self.queue_url.split(':')[4] if ':' in self.queue_url else 'Unknown'}\n"
                         f"\n"
                         f"🔧 TROUBLESHOOTING STEPS:\n"
-                        f"{'─'*80}\n"
+                        f"{'─' * 80}\n"
                         f"1. Verify queue exists in AWS Console:\n"
                         f"   - Navigate to SQS in region: {settings.AWS_SNS_REGION}\n"
                         f"   - Search for queue: {queue_name}\n"
@@ -154,7 +154,7 @@ class DriverReconnectConsumer:
                         f"   - AWS_SNS_REGION: {settings.AWS_SNS_REGION}\n"
                         f"\n"
                         f"📝 This error will not be logged again until service restart.\n"
-                        f"{'='*80}\n"
+                        f"{'=' * 80}\n"
                     )
                     self._queue_unavailable_logged = True
 
