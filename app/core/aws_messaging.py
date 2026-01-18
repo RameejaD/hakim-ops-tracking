@@ -36,18 +36,6 @@ AWS_REGION = (
 # SNS Topic name (from settings)
 SNS_TOPIC_BOOKING_EVENTS = settings.AWS_SNS_TOPIC_NAME
 
-# SQS Queue URLs (from settings)
-SQS_QUEUE_URL = settings.AWS_SQS_QUEUE_URL
-SQS_DLQ_URL = settings.AWS_SQS_DLQ_URL
-
-# Derived SQS names/prefixes used when creating queues dynamically
-SQS_DLQ_NAME = (
-    settings.AWS_SQS_DLQ_URL.rsplit("/", 1)[-1]
-    if settings.AWS_SQS_DLQ_URL
-    else "hakim-events-dlq"
-)
-SQS_QUEUE_PREFIX = settings.AWS_SNS_TOPIC_NAME or "hakim-booking-events"
-
 
 class AWSMessagingClient:
     """AWS SNS/SQS client wrapper for event messaging."""
@@ -236,9 +224,11 @@ class AWSMessagingClient:
             }
 
             # For regular queues (not DLQ), configure dead letter queue
+            # Note: Legacy code - not used in role-based SQS architecture
             if not is_dlq:
-                # First ensure DLQ exists
-                dlq_url = self.get_or_create_queue(SQS_DLQ_NAME, is_dlq=True)
+                # Derive DLQ name from queue name by appending -dlq
+                dlq_name = f"{queue_name}-dlq"
+                dlq_url = self.get_or_create_queue(dlq_name, is_dlq=True)
                 if dlq_url:
                     # Get DLQ ARN
                     dlq_attrs = self.sqs_client.get_queue_attributes(
@@ -653,7 +643,9 @@ def setup_event_queues_for_user(user_id: UUID, user_type: str) -> bool:
     Returns:
         bool: True if setup successful
     """
-    queue_name = f"{SQS_QUEUE_PREFIX}-{user_type}-{user_id}"
+    # Legacy function - not used in role-based SQS architecture
+    queue_prefix = settings.AWS_SNS_TOPIC_NAME or "hakim-booking-events"
+    queue_name = f"{queue_prefix}-{user_type}-{user_id}"
 
     # Create queue
     queue_url = messaging_client.get_or_create_queue(queue_name)
@@ -684,7 +676,9 @@ def get_user_queue_name(user_id: UUID, user_type: str) -> str:
     Returns:
         str: Queue name
     """
-    return f"{SQS_QUEUE_PREFIX}-{user_type}-{user_id}"
+    # Legacy function - not used in role-based SQS architecture
+    queue_prefix = settings.AWS_SNS_TOPIC_NAME or "hakim-booking-events"
+    return f"{queue_prefix}-{user_type}-{user_id}"
 
 
 def send_event_to_user_queue(
