@@ -89,9 +89,9 @@ class DLQHandler:
 
             if not self._error_logged:
                 logger.error(
-                    f"\n{'='*80}\n"
+                    f"\n{'=' * 80}\n"
                     f"❌ DLQ HANDLER ERROR - ACTION REQUIRED FOR DEVOPS\n"
-                    f"{'='*80}\n"
+                    f"{'=' * 80}\n"
                     f"Queue Type:    Dead Letter Queue (DLQ)\n"
                     f"Queue Name:    {queue_name}\n"
                     f"Queue URL:     {self.dlq_url}\n"
@@ -100,13 +100,13 @@ class DLQHandler:
                     f"Region:        {settings.AWS_SNS_REGION}\n"
                     f"\n"
                     f"🔧 TROUBLESHOOTING:\n"
-                    f"{'─'*80}\n"
+                    f"{'─' * 80}\n"
                     f"1. Verify DLQ exists in AWS SQS Console (region: {settings.AWS_SNS_REGION})\n"
                     f"2. Check IAM permissions: sqs:ReceiveMessage, sqs:DeleteMessage\n"
                     f"3. Verify environment variable: AWS_SQS_DLQ_URL={self.dlq_url}\n"
                     f"\n"
                     f"📝 This error will only be logged once.\n"
-                    f"{'='*80}\n"
+                    f"{'=' * 80}\n"
                 )
                 self._error_logged = True
 
