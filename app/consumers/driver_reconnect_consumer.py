@@ -130,7 +130,7 @@ class DriverReconnectConsumer:
                         f"Error Code:    {error_code}\n"
                         f"Error Message: {error_message}\n"
                         f"Region:        {settings.AWS_SNS_REGION}\n"
-                        f"AWS Account:   {self.queue_url.split(':')[4] if ':' in self.queue_url else 'Unknown'}\n"
+                        f"AWS Account:   {self.queue_url.split('/')[3] if '/' in self.queue_url and len(self.queue_url.split('/')) > 3 else 'Unknown'}\n"
                         f"\n"
                         f"🔧 TROUBLESHOOTING STEPS:\n"
                         f"{'─' * 80}\n"
