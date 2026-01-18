@@ -149,14 +149,16 @@ async def _listen_for_messages() -> None:
                 }
                 build_time = (time.perf_counter() - build_start) * 1000
 
-                # Broadcast to target rooms
+                # Broadcast to target rooms with deduplication
                 if target_rooms:
                     logger.info(
                         f"🔔 Received event {ws_message.get('event_type')} for rooms: {target_rooms} | "
                         f"Parse: {parse_time:.2f}ms, Build: {build_time:.2f}ms"
                     )
                     broadcast_start = time.perf_counter()
-                    sent = await manager.send_to_rooms(target_rooms, ws_message)
+                    sent = await manager.send_event_to_rooms_with_deduplication(
+                        target_rooms, ws_message
+                    )
                     broadcast_time = (time.perf_counter() - broadcast_start) * 1000
                     total_time = (time.perf_counter() - message_start) * 1000
 
