@@ -39,14 +39,26 @@ class DriverReconnectConsumer:
             None  # Will be initialized in start()
         )
         self._sqs_client = None
+        self._error_count = 0
+        self._max_errors = 5  # Stop after 5 consecutive errors
+        self._queue_unavailable_logged = False
 
     async def start(self):
         """Start consuming reconnection messages."""
         self.running = True
         self.state_manager = await get_state_manager()
 
+        # Extract queue name from URL for easier identification
+        queue_name = self.queue_url.split("/")[-1] if self.queue_url else "Unknown"
+
         logger.info(
-            f"🚀 Starting Driver Reconnect Consumer for queue: {self.queue_url}"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🚀 Starting Driver Reconnect Consumer\n"
+            f"   Queue Name: {queue_name}\n"
+            f"   Queue URL: {self.queue_url}\n"
+            f"   DLQ URL: {self.dlq_url or 'Not configured'}\n"
+            f"   Region: {settings.AWS_SNS_REGION}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
 
         async with self.session.client(
@@ -85,6 +97,8 @@ class DriverReconnectConsumer:
 
             messages = response.get("Messages", [])
             if not messages:
+                # Reset error count on successful poll
+                self._error_count = 0
                 return
 
             logger.info(f"📨 Received {len(messages)} reconnection messages")
@@ -93,10 +107,86 @@ class DriverReconnectConsumer:
             for msg in messages:
                 await self._process_message(sqs_client, msg)
 
+            # Reset error count on successful processing
+            self._error_count = 0
+
         except ClientError as e:
-            logger.error(f"SQS receive error: {e}")
+            error_code = e.response.get("Error", {}).get("Code", "")
+            error_message = e.response.get("Error", {}).get("Message", str(e))
+            queue_name = self.queue_url.split("/")[-1] if self.queue_url else "Unknown"
+
+            # Handle queue not found/permission errors specially
+            if error_code in [
+                "AWS.SimpleQueueService.NonExistentQueue",
+                "AccessDenied",
+            ]:
+                if not self._queue_unavailable_logged:
+                    logger.error(
+                        f"\n{'='*80}\n"
+                        f"❌ SQS QUEUE ERROR - ACTION REQUIRED FOR DEVOPS\n"
+                        f"{'='*80}\n"
+                        f"Queue Name:    {queue_name}\n"
+                        f"Queue URL:     {self.queue_url}\n"
+                        f"Error Code:    {error_code}\n"
+                        f"Error Message: {error_message}\n"
+                        f"Region:        {settings.AWS_SNS_REGION}\n"
+                        f"AWS Account:   {self.queue_url.split(':')[4] if ':' in self.queue_url else 'Unknown'}\n"
+                        f"\n"
+                        f"🔧 TROUBLESHOOTING STEPS:\n"
+                        f"{'─'*80}\n"
+                        f"1. Verify queue exists in AWS Console:\n"
+                        f"   - Navigate to SQS in region: {settings.AWS_SNS_REGION}\n"
+                        f"   - Search for queue: {queue_name}\n"
+                        f"\n"
+                        f"2. Check IAM permissions for EC2 instance role:\n"
+                        f"   Required permissions:\n"
+                        f"   - sqs:ReceiveMessage\n"
+                        f"   - sqs:DeleteMessage\n"
+                        f"   - sqs:GetQueueAttributes\n"
+                        f"   - sqs:ChangeMessageVisibility\n"
+                        f"\n"
+                        f"3. Verify queue policy allows EC2 role:\n"
+                        f"   - Check queue Access Policy in SQS console\n"
+                        f"   - Ensure EC2 instance role is granted access\n"
+                        f"\n"
+                        f"4. Check environment variables:\n"
+                        f"   - SQS_DRIVER_QUEUE_URL: {self.queue_url}\n"
+                        f"   - AWS_SNS_REGION: {settings.AWS_SNS_REGION}\n"
+                        f"\n"
+                        f"📝 This error will not be logged again until service restart.\n"
+                        f"{'='*80}\n"
+                    )
+                    self._queue_unavailable_logged = True
+
+                # Stop trying if queue doesn't exist or no permissions
+                self._error_count += 1
+                if self._error_count >= self._max_errors:
+                    logger.warning(
+                        f"\n⛔ STOPPING SQS CONSUMER\n"
+                        f"   Queue: {queue_name}\n"
+                        f"   Reason: {self._max_errors} consecutive errors\n"
+                        f"   Action: Consumer will not restart until service is redeployed with correct configuration.\n"
+                    )
+                    self.running = False
+                    return
+
+                # Wait longer between retries for these errors
+                await asyncio.sleep(30)
+            else:
+                # Other SQS errors - log with details
+                logger.error(
+                    f"\n⚠️  SQS Error (Queue: {queue_name})\n"
+                    f"   Error Code: {error_code}\n"
+                    f"   Message: {error_message}\n"
+                    f"   Queue URL: {self.queue_url}\n"
+                )
+                self._error_count += 1
+                await asyncio.sleep(5)
+
         except Exception as e:
             logger.error(f"Unexpected error polling: {e}", exc_info=True)
+            self._error_count += 1
+            await asyncio.sleep(5)
 
     async def _process_message(self, sqs_client, message: Dict[str, Any]):
         """

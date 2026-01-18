@@ -27,13 +27,25 @@ class DLQHandler:
         self.running = False
         self.session = aioboto3.Session()
         self.state_manager: Optional[RedisStateManager] = None
+        self._error_logged = False
 
     async def start(self):
         """Start monitoring DLQ."""
         self.running = True
         self.state_manager = await get_state_manager()
 
-        logger.info(f"🚨 Starting DLQ Handler for queue: {self.dlq_url}")
+        # Extract queue name from URL
+        queue_name = self.dlq_url.split("/")[-1] if self.dlq_url else "Unknown"
+
+        logger.info(
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🚨 Starting Dead Letter Queue (DLQ) Handler\n"
+            f"   Queue Name: {queue_name}\n"
+            f"   Queue URL: {self.dlq_url}\n"
+            f"   Region: {settings.AWS_SNS_REGION}\n"
+            f"   Poll Interval: 60 seconds\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        )
 
         async with self.session.client(
             "sqs",
@@ -71,7 +83,32 @@ class DLQHandler:
                 await self._process_dlq_message(sqs_client, msg)
 
         except ClientError as e:
-            logger.error(f"DLQ poll error: {e}")
+            error_code = e.response.get("Error", {}).get("Code", "")
+            error_message = e.response.get("Error", {}).get("Message", str(e))
+            queue_name = self.dlq_url.split("/")[-1] if self.dlq_url else "Unknown"
+
+            if not self._error_logged:
+                logger.error(
+                    f"\n{'='*80}\n"
+                    f"❌ DLQ HANDLER ERROR - ACTION REQUIRED FOR DEVOPS\n"
+                    f"{'='*80}\n"
+                    f"Queue Type:    Dead Letter Queue (DLQ)\n"
+                    f"Queue Name:    {queue_name}\n"
+                    f"Queue URL:     {self.dlq_url}\n"
+                    f"Error Code:    {error_code}\n"
+                    f"Error Message: {error_message}\n"
+                    f"Region:        {settings.AWS_SNS_REGION}\n"
+                    f"\n"
+                    f"🔧 TROUBLESHOOTING:\n"
+                    f"{'─'*80}\n"
+                    f"1. Verify DLQ exists in AWS SQS Console (region: {settings.AWS_SNS_REGION})\n"
+                    f"2. Check IAM permissions: sqs:ReceiveMessage, sqs:DeleteMessage\n"
+                    f"3. Verify environment variable: AWS_SQS_DLQ_URL={self.dlq_url}\n"
+                    f"\n"
+                    f"📝 This error will only be logged once.\n"
+                    f"{'='*80}\n"
+                )
+                self._error_logged = True
 
     async def _process_dlq_message(self, sqs_client, message: Dict[str, Any]):
         """Process a DLQ message."""

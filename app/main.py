@@ -45,22 +45,36 @@ async def lifespan(app: FastAPI):
 
     # Start driver reconnection consumer (production only)
     if not settings.EVENTS_LOCAL_MODE:
+        logger.info(
+            f"\n{'='*80}\n"
+            f"🔧 SQS CONSUMER CONFIGURATION\n"
+            f"{'='*80}\n"
+            f"Mode:                 {'LOCAL (SQS Disabled)' if settings.EVENTS_LOCAL_MODE else 'PRODUCTION (SQS Enabled)'}\n"
+            f"Driver Queue URL:     {settings.SQS_DRIVER_QUEUE_URL or 'Not configured'}\n"
+            f"DLQ URL:             {settings.AWS_SQS_DLQ_URL or 'Not configured'}\n"
+            f"Region:              {settings.AWS_SNS_REGION}\n"
+            f"{'='*80}"
+        )
+
         try:
             from app.consumers.driver_reconnect_consumer import (
                 start_driver_reconnect_consumer,
             )
 
             await start_driver_reconnect_consumer()
-            logger.info("Driver reconnection consumer started")
 
             # Start DLQ handler if DLQ URL is configured
             if settings.AWS_SQS_DLQ_URL:
                 from app.consumers.dlq_handler import start_dlq_handler
 
                 await start_dlq_handler(settings.AWS_SQS_DLQ_URL)
-                logger.info("DLQ handler started")
         except Exception as e:
-            logger.warning(f"Failed to start driver reconnection consumer: {e}")
+            logger.error(
+                f"\n❌ FAILED TO START SQS CONSUMERS\n"
+                f"   Error: {e}\n"
+                f"   The service will continue running but SQS message processing is disabled.\n",
+                exc_info=True,
+            )
 
     # Start approval timeout service
     try:
