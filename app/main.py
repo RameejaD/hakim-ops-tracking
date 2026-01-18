@@ -54,10 +54,10 @@ async def lifespan(app: FastAPI):
             logger.info("Driver reconnection consumer started")
 
             # Start DLQ handler if DLQ URL is configured
-            if settings.SQS_DRIVER_EVENTS_DLQ_URL:
+            if settings.AWS_SQS_DLQ_URL:
                 from app.consumers.dlq_handler import start_dlq_handler
 
-                await start_dlq_handler(settings.SQS_DRIVER_EVENTS_DLQ_URL)
+                await start_dlq_handler(settings.AWS_SQS_DLQ_URL)
                 logger.info("DLQ handler started")
         except Exception as e:
             logger.warning(f"Failed to start driver reconnection consumer: {e}")
