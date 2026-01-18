@@ -393,12 +393,12 @@ async def start_driver_reconnect_consumer() -> None:
         logger.warning("Driver reconnect consumer already running")
         return
 
-    queue_url = settings.SQS_DRIVER_EVENTS_QUEUE_URL
-    dlq_url = settings.SQS_DRIVER_EVENTS_DLQ_URL
+    queue_url = settings.SQS_DRIVER_QUEUE_URL
+    dlq_url = settings.AWS_SQS_DLQ_URL
 
     if not queue_url:
         logger.warning(
-            "SQS_DRIVER_EVENTS_QUEUE_URL not configured, skipping reconnect consumer"
+            "SQS_DRIVER_QUEUE_URL not configured, skipping reconnect consumer"
         )
         return
 
