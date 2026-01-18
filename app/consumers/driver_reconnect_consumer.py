@@ -492,6 +492,24 @@ class DriverReconnectConsumer:
 _reconnect_consumer: Optional[DriverReconnectConsumer] = None
 
 
+def _derive_dlq_url(queue_url: str) -> str:
+    """
+    Derive DLQ URL from queue URL by appending -dlq to queue name.
+
+    Example:
+    Input:  https://sqs.me-central-1.amazonaws.com/499090205322/hakim-driver-events-dev
+    Output: https://sqs.me-central-1.amazonaws.com/499090205322/hakim-driver-events-dev-dlq
+    """
+    if not queue_url:
+        return ""
+
+    # Split URL to get queue name and append -dlq
+    parts = queue_url.rsplit("/", 1)
+    if len(parts) == 2:
+        return f"{parts[0]}/{parts[1]}-dlq"
+    return ""
+
+
 async def start_driver_reconnect_consumer() -> None:
     """Start the driver reconnection consumer."""
     global _reconnect_consumer
@@ -501,7 +519,7 @@ async def start_driver_reconnect_consumer() -> None:
         return
 
     queue_url = settings.SQS_DRIVER_QUEUE_URL
-    dlq_url = settings.AWS_SQS_DLQ_URL
+    dlq_url = _derive_dlq_url(queue_url)  # Derive DLQ URL automatically
 
     if not queue_url:
         logger.warning(
