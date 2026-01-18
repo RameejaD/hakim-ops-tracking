@@ -60,7 +60,7 @@ class Settings(BaseSettings):
 
     # AWS SNS/SQS for Event Persistence
     AWS_SNS_TOPIC_NAME: str = "hakim-booking-events"
-    AWS_SNS_REGION: str = "ap-south-1"
+    AWS_SNS_REGION: str = "me-central-1"
     AWS_SQS_QUEUE_URL: str = ""
     AWS_SQS_DLQ_URL: str = ""
 
