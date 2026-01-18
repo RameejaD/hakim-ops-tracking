@@ -42,6 +42,23 @@ class DriverReconnectConsumer:
         self._error_count = 0
         self._max_errors = 5  # Stop after 5 consecutive errors
         self._queue_unavailable_logged = False
+        # Extract region from queue URL
+        self.region = self._extract_region_from_url(queue_url)
+
+    def _extract_region_from_url(self, url: str) -> str:
+        """
+        Extract AWS region from SQS queue URL.
+        URL format: https://sqs.{region}.amazonaws.com/{account}/{queue}
+        """
+        try:
+            if url and "sqs." in url and ".amazonaws.com" in url:
+                # Extract region from URL: sqs.{region}.amazonaws.com
+                parts = url.split("sqs.")[1].split(".amazonaws.com")[0]
+                return parts
+        except Exception as e:
+            logger.warning(f"Failed to extract region from URL: {e}")
+        # Fallback to config region
+        return settings.AWS_SNS_REGION
 
     async def start(self):
         """Start consuming reconnection messages."""
@@ -57,13 +74,13 @@ class DriverReconnectConsumer:
             f"   Queue Name: {queue_name}\n"
             f"   Queue URL: {self.queue_url}\n"
             f"   DLQ URL: {self.dlq_url or 'Not configured'}\n"
-            f"   Region: {settings.AWS_SNS_REGION}\n"
+            f"   Region: {self.region}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
 
         async with self.session.client(
             "sqs",
-            region_name=settings.AWS_SNS_REGION,
+            region_name=self.region,
         ) as sqs_client:
             self._sqs_client = sqs_client
             while self.running:
@@ -129,13 +146,13 @@ class DriverReconnectConsumer:
                         f"Queue URL:     {self.queue_url}\n"
                         f"Error Code:    {error_code}\n"
                         f"Error Message: {error_message}\n"
-                        f"Region:        {settings.AWS_SNS_REGION}\n"
+                        f"Region:        {self.region}\n"
                         f"AWS Account:   {self.queue_url.split('/')[3] if '/' in self.queue_url and len(self.queue_url.split('/')) > 3 else 'Unknown'}\n"
                         f"\n"
                         f"🔧 TROUBLESHOOTING STEPS:\n"
                         f"{'─' * 80}\n"
                         f"1. Verify queue exists in AWS Console:\n"
-                        f"   - Navigate to SQS in region: {settings.AWS_SNS_REGION}\n"
+                        f"   - Navigate to SQS in region: {self.region}\n"
                         f"   - Search for queue: {queue_name}\n"
                         f"\n"
                         f"2. Check IAM permissions for EC2 instance role:\n"
@@ -151,7 +168,7 @@ class DriverReconnectConsumer:
                         f"\n"
                         f"4. Check environment variables:\n"
                         f"   - SQS_DRIVER_QUEUE_URL: {self.queue_url}\n"
-                        f"   - AWS_SNS_REGION: {settings.AWS_SNS_REGION}\n"
+                        f"   - Region (extracted from URL): {self.region}\n"
                         f"\n"
                         f"📝 This error will not be logged again until service restart.\n"
                         f"{'=' * 80}\n"
