@@ -28,6 +28,23 @@ class DLQHandler:
         self.session = aioboto3.Session()
         self.state_manager: Optional[RedisStateManager] = None
         self._error_logged = False
+        # Extract region from queue URL
+        self.region = self._extract_region_from_url(dlq_url)
+
+    def _extract_region_from_url(self, url: str) -> str:
+        """
+        Extract AWS region from SQS queue URL.
+        URL format: https://sqs.{region}.amazonaws.com/{account}/{queue}
+        """
+        try:
+            if url and "sqs." in url and ".amazonaws.com" in url:
+                # Extract region from URL: sqs.{region}.amazonaws.com
+                parts = url.split("sqs.")[1].split(".amazonaws.com")[0]
+                return parts
+        except Exception as e:
+            logger.warning(f"Failed to extract region from DLQ URL: {e}")
+        # Fallback to config region
+        return settings.AWS_SNS_REGION
 
     async def start(self):
         """Start monitoring DLQ."""
@@ -42,14 +59,14 @@ class DLQHandler:
             f"🚨 Starting Dead Letter Queue (DLQ) Handler\n"
             f"   Queue Name: {queue_name}\n"
             f"   Queue URL: {self.dlq_url}\n"
-            f"   Region: {settings.AWS_SNS_REGION}\n"
+            f"   Region: {self.region}\n"
             f"   Poll Interval: 60 seconds\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
 
         async with self.session.client(
             "sqs",
-            region_name=settings.AWS_SNS_REGION,
+            region_name=self.region,
         ) as sqs_client:
             while self.running:
                 try:
@@ -97,11 +114,11 @@ class DLQHandler:
                     f"Queue URL:     {self.dlq_url}\n"
                     f"Error Code:    {error_code}\n"
                     f"Error Message: {error_message}\n"
-                    f"Region:        {settings.AWS_SNS_REGION}\n"
+                    f"Region:        {self.region}\n"
                     f"\n"
                     f"🔧 TROUBLESHOOTING:\n"
                     f"{'─' * 80}\n"
-                    f"1. Verify DLQ exists in AWS SQS Console (region: {settings.AWS_SNS_REGION})\n"
+                    f"1. Verify DLQ exists in AWS SQS Console (region: {self.region})\n"
                     f"2. Check IAM permissions: sqs:ReceiveMessage, sqs:DeleteMessage\n"
                     f"3. Verify environment variable: AWS_SQS_DLQ_URL={self.dlq_url}\n"
                     f"\n"
