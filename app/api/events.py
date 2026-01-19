@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.auth import get_current_user
 from app.core.logging import get_logger
+from app.core.dependencies import get_user_language
 from app.models.events import BookingEvent
 from app.models.event_log import EventLog
 from app.events import EventType, ActorRole, publish_event, determine_target_rooms
@@ -262,6 +263,7 @@ async def get_missed_events(
     limit: int = Query(100, ge=1, le=500, description="Maximum events to return"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
+    user_lang: str = Depends(get_user_language),
 ):
     """
     Get missed events for the current user while they were offline.
@@ -471,6 +473,7 @@ async def get_event(
     event_id: UUID,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
+    user_lang: str = Depends(get_user_language),
 ):
     """Get a specific event."""
     result = await db.execute(

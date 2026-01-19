@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.auth import get_current_user, get_current_user_with_auth
 from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+from app.core.dependencies import get_user_language
+from app.core.translation_utils import raise_translated_error
 from app.services.step_service import get_step_service
 from app.services.fee_service import get_fee_service
 from app.models.driver_steps import ServiceType
@@ -195,6 +197,7 @@ async def handle_first_step_start(
     step,
     authorization: str,
     db: AsyncSession,
+    user_lang: str = "en",
 ) -> None:
     """
     Handle starting the first step (drive_to_location) for scheduled bookings.
@@ -252,9 +255,8 @@ async def handle_first_step_start(
                     f"Failed to start dispatch for booking {booking_id}: "
                     f"{response.status_code} - {response.text}"
                 )
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"Failed to start dispatch: {response.text}",
+                await raise_translated_error(
+                    "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
                 )
 
             logger.info(
@@ -267,9 +269,8 @@ async def handle_first_step_start(
             f"HTTP error calling booking-engagement to start dispatch "
             f"for booking {booking_id}: {e}"
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to communicate with booking service to start dispatch",
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )
 
 
@@ -289,6 +290,7 @@ async def initialize_steps(
     request: InitializeStepsRequest,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
+    user_lang: str = Depends(get_user_language),
 ):
     """
     Initialize all workflow steps for a booking.
@@ -320,18 +322,12 @@ async def initialize_steps(
     service_type_key = request.routing_option or request.service_type
 
     if not service_type_key:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Either routing_option or service_type must be provided",
-        )
+        await raise_translated_error("OPS_E001", user_lang, status.HTTP_400_BAD_REQUEST)
 
     service_type = service_type_mapping.get(service_type_key)
 
     if not service_type:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid routing_option/service_type: {service_type_key}. Must be one of: {list(service_type_mapping.keys())}",
-        )
+        await raise_translated_error("OPS_E001", user_lang, status.HTTP_400_BAD_REQUEST)
 
     # For service_centre, driver_id is optional
     if service_type == ServiceType.SERVICE_CENTER and not request.driver_id:
@@ -340,9 +336,8 @@ async def initialize_steps(
     else:
         driver_id = request.driver_id
         if not driver_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="driver_id is required for this service type",
+            await raise_translated_error(
+                "OPS_E002", user_lang, status.HTTP_400_BAD_REQUEST
             )
 
     service = get_step_service(db)
@@ -392,9 +387,8 @@ async def initialize_steps(
 
     except Exception as e:
         logger.error(f"Error initializing steps: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to initialize steps: {str(e)}",
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )
 
 
@@ -693,6 +687,7 @@ async def update_step(
     request: UpdateStepRequest,
     db: AsyncSession = Depends(get_db),
     user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
 ):
     """
     Update step status (start/complete/skip).
@@ -740,6 +735,7 @@ async def update_step(
                     step=step,
                     authorization=authorization,
                     db=db,
+                    user_lang=user_lang,
                 )
 
         elif request.action == "complete":
@@ -760,9 +756,8 @@ async def update_step(
                 reason=request.reason,
             )
         else:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid action. Must be one of: start, complete, skip",
+            await raise_translated_error(
+                "OPS_I004", user_lang, status.HTTP_400_BAD_REQUEST
             )
 
         # Fetch body check approval status from booking-engagement for dynamic display name
@@ -849,6 +844,7 @@ async def update_step_metadata(
     metadata: StepMetadataUpdate,
     db: AsyncSession = Depends(get_db),
     user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
 ):
     """Update step metadata."""
     current_user, authorization = user_auth
@@ -947,6 +943,7 @@ async def get_fee_details(
     booking_id: UUID,
     db: AsyncSession = Depends(get_db),
     user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
 ):
     """
     Get fee details for a booking.
@@ -1019,7 +1016,6 @@ async def get_fee_details(
             f"Unexpected error fetching fee details for booking {booking_id}: {e}",
             exc_info=True,
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch fee details. Please try again.",
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )

@@ -31,6 +31,30 @@ async def translate_message(message_key: str, language: str = "en") -> str:
     return message
 
 
+async def get_translated_error(
+    message_key: str,
+    language: str,
+    status_code: int = 400,
+) -> dict:
+    """
+    Get a translated error response dict.
+
+    Args:
+        message_key: Translation key
+        language: Target language
+        status_code: HTTP status code
+
+    Returns:
+        Error response dict with translated message
+    """
+    message = await translate_message(message_key, language)
+    return {
+        "detail": message,
+        "message_key": message_key,
+        "status_code": status_code,
+    }
+
+
 async def raise_translated_error(
     message_key: str,
     language: str,

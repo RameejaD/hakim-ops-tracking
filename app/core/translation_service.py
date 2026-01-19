@@ -7,7 +7,7 @@ by hakim-customers-partners service and shared across all microservices.
 Cache Key Format: hakim:translation:{message_key}:{language}
 """
 
-from typing import Optional
+from typing import Optional, Dict
 import redis.asyncio as redis
 from app.core.logging import get_logger
 
@@ -56,6 +56,26 @@ class TranslationService:
         # If not in cache at all, return the message key itself
         logger.warning(f"Translation not found in cache: {message_key}:{language}")
         return message_key
+
+    async def get_bulk_translations(
+        self, message_keys: list[str], language: str = "en"
+    ) -> Dict[str, str]:
+        """
+        Get multiple translations in one call.
+
+        Args:
+            message_keys: List of translation keys
+            language: Target language
+
+        Returns:
+            Dictionary mapping message_key -> translated text
+        """
+        translations = {}
+
+        for key in message_keys:
+            translations[key] = await self.get_translation(key, language)
+
+        return translations
 
 
 # Global translation service instance
