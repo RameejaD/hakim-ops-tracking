@@ -64,7 +64,7 @@ class FeeDetailsService:
                 ):
                     quotation_id = booking_data["quote"]["quotation_id"]
 
-                payment_method: str = booking_data.get("payment_method", "").lower()
+                payment_method: str = (booking_data.get("payment_method") or "").lower()
 
                 # If payment is not cash/COD, return empty or error
                 if payment_method not in ["cod", "cash", "pay_on_delivery"]:
