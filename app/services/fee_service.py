@@ -66,27 +66,31 @@ class FeeDetailsService:
 
                 payment_method: str = (booking_data.get("payment_method") or "").lower()
 
-                # If payment method is not set or not cash/COD, return minimal response
-                if not payment_method or payment_method not in [
+                # Determine if cash collection is required
+                requires_cash_collection = payment_method in [
                     "cod",
                     "cash",
                     "pay_on_delivery",
-                ]:
-                    return {
-                        "requires_cash_collection": False,
-                        "payment_method": payment_method if payment_method else None,
-                    }
+                ]
 
-                # If quotation_id exists, fetch quote details
+                # Get fee details regardless of payment method
                 if quotation_id:
-                    return await self._get_fee_details_from_quotation(
+                    fee_details = await self._get_fee_details_from_quotation(
                         quotation_id, authorization
                     )
                 else:
                     # Use fixed price from booking
-                    return await self._get_fee_details_from_booking(
+                    fee_details = await self._get_fee_details_from_booking(
                         booking_data, authorization
                     )
+
+                # Add payment method info to response
+                fee_details["requires_cash_collection"] = requires_cash_collection
+                fee_details["payment_method"] = (
+                    payment_method if payment_method else None
+                )
+
+                return fee_details
 
         except httpx.HTTPError as e:
             logger.error(f"HTTP error fetching fee details: {e}", exc_info=True)
