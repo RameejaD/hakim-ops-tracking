@@ -66,11 +66,16 @@ class FeeDetailsService:
 
                 payment_method: str = (booking_data.get("payment_method") or "").lower()
 
-                # If payment is not cash/COD, return empty or error
-                if payment_method not in ["cod", "cash", "pay_on_delivery"]:
-                    raise ValueError(
-                        f"Payment method '{payment_method}' does not require cash collection"
-                    )
+                # If payment method is not set or not cash/COD, return minimal response
+                if not payment_method or payment_method not in [
+                    "cod",
+                    "cash",
+                    "pay_on_delivery",
+                ]:
+                    return {
+                        "requires_cash_collection": False,
+                        "payment_method": payment_method if payment_method else None,
+                    }
 
                 # If quotation_id exists, fetch quote details
                 if quotation_id:
