@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.auth import get_current_user
+from app.core.dependencies import get_user_language
 from app.services.approval_service import get_approval_service
 from app.models.approvals import ApprovalType
 
@@ -101,6 +102,7 @@ async def create_approval(
     request: CreateApprovalRequest,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
+    user_lang: str = Depends(get_user_language),
 ):
     """Create a new approval request."""
     try:
@@ -173,6 +175,7 @@ async def respond_to_approval(
     request: RespondToApprovalRequest,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
+    user_lang: str = Depends(get_user_language),
 ):
     """Respond to an approval request."""
     service = get_approval_service(db)
@@ -224,6 +227,7 @@ async def get_approval(
     approval_id: UUID,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
+    user_lang: str = Depends(get_user_language),
 ):
     """Get approval request details."""
     service = get_approval_service(db)
@@ -344,6 +348,7 @@ async def cancel_approval(
     reason: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
+    user_lang: str = Depends(get_user_language),
 ):
     """Cancel a pending approval request."""
     service = get_approval_service(db)

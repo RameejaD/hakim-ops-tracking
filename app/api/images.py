@@ -10,6 +10,8 @@ from typing import List
 import logging
 
 from app.core.database import get_db
+from app.core.dependencies import get_user_language
+from app.core.translation_utils import raise_translated_error
 from app.services.s3_service import S3Service
 from app.schemas.approval import InspectionImageResponse
 
@@ -60,6 +62,7 @@ async def upload_inspection_image(
     file: UploadFile = File(...),
     notes: str | None = None,
     db: AsyncSession = Depends(get_db),
+    user_lang: str = Depends(get_user_language),
 ) -> InspectionImageResponse:
     """
     Upload an inspection image.
@@ -149,10 +152,10 @@ async def upload_inspection_image(
     except Exception as e:
         await db.rollback()
         logger.error(f"Failed to upload inspection image: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to upload image: {str(e)}",
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+        raise  # Unreachable, but satisfies type checker
 
 
 @router.get(
@@ -208,6 +211,7 @@ async def get_approval_images(
 async def delete_inspection_image(
     image_id: UUID,
     db: AsyncSession = Depends(get_db),
+    user_lang: str = Depends(get_user_language),
 ) -> None:
     """
     Delete an inspection image.
@@ -253,7 +257,6 @@ async def delete_inspection_image(
     except Exception as e:
         await db.rollback()
         logger.error(f"Failed to delete inspection image: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete image: {str(e)}",
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )

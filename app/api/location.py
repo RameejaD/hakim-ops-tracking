@@ -9,6 +9,8 @@ from typing import List
 
 from app.core.database import get_db
 from app.services.location_service import LocationService
+from app.core.dependencies import get_user_language
+from app.core.translation_utils import raise_translated_error
 from app.schemas.location import (
     LocationUpdateCreate,
     LocationUpdateResponse,
@@ -33,6 +35,7 @@ def get_location_service(db: AsyncSession = Depends(get_db)) -> LocationService:
 async def create_location_update(
     location_data: LocationUpdateCreate,
     service: LocationService = Depends(get_location_service),
+    user_lang: str = Depends(get_user_language),
 ) -> LocationUpdateResponse:
     """
     Create a new location update with ETA calculation.
@@ -43,11 +46,11 @@ async def create_location_update(
     """
     try:
         return await service.create_location_update(location_data)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create location update: {str(e)}",
+    except Exception:
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+        raise  # Unreachable, but satisfies type checker
 
 
 @router.get(
@@ -59,6 +62,7 @@ async def create_location_update(
 async def get_latest_location(
     booking_id: UUID,
     service: LocationService = Depends(get_location_service),
+    user_lang: str = Depends(get_user_language),
 ) -> DriverLocationResponse:
     """
     Get latest driver location for a booking.
@@ -91,6 +95,7 @@ async def get_location_history(
     booking_id: UUID,
     limit: int = 50,
     service: LocationService = Depends(get_location_service),
+    user_lang: str = Depends(get_user_language),
 ) -> List[LocationUpdateResponse]:
     """
     Get location history for a booking.
@@ -102,9 +107,6 @@ async def get_location_history(
     Returns list of location updates ordered by timestamp (most recent first).
     """
     if limit > 500:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Limit cannot exceed 500 records",
-        )
+        await raise_translated_error("OPS_E005", user_lang, status.HTTP_400_BAD_REQUEST)
 
     return await service.get_location_history(booking_id, limit)
