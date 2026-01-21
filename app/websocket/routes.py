@@ -330,10 +330,11 @@ async def service_center_websocket(
         await websocket.close(code=4003, reason="Service center access required")
         raise WebSocketDisconnect(code=4003)
 
-    # Subscribe to service center room
+    # Subscribe to service center room only
+    # Note: Do NOT subscribe to admin:dashboard:bookings as that would receive
+    # events from ALL service centers, not just this one
     initial_rooms = [
         f"service_center:{service_center_id}",
-        "admin:dashboard:bookings",  # Also get general booking events
     ]
 
     logger.info(
