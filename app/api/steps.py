@@ -555,16 +555,36 @@ async def get_booking_steps(
     vehicle_details = None
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            # Fetch booking data to get vehicle_id and dispatch VIN verification status
-            booking_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
-            logger.info(f"Fetching booking data from: {booking_url}")
+        import asyncio
 
-            booking_response = await client.get(
-                booking_url, headers={"Authorization": authorization}
+        # Use shorter timeout to avoid holding DB connection too long
+        # These are supplementary calls - steps will still return if these fail
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            # Fetch booking data and body check status in parallel for better performance
+            booking_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+            body_check_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+
+            logger.info(
+                f"Fetching booking and body check data in parallel for {booking_id}"
             )
 
-            if booking_response.status_code == 200:
+            # Make both requests in parallel
+            booking_task = client.get(
+                booking_url, headers={"Authorization": authorization}
+            )
+            body_check_task = client.get(
+                body_check_url, headers={"Authorization": authorization}
+            )
+
+            booking_response, body_check_response = await asyncio.gather(
+                booking_task, body_check_task, return_exceptions=True
+            )
+
+            # Process booking response
+            if (
+                not isinstance(booking_response, Exception)
+                and booking_response.status_code == 200
+            ):
                 booking_data = booking_response.json()
                 if "data" in booking_data:
                     booking_data = booking_data["data"]
@@ -607,20 +627,18 @@ async def get_booking_steps(
                     logger.info(
                         f"Got vehicle details for booking {booking_id}, vin_verified={vehicle_details.vin_verified}"
                     )
+            elif isinstance(booking_response, Exception):
+                logger.warning(f"Failed to fetch booking data: {booking_response}")
             else:
                 logger.warning(
                     f"Failed to fetch booking data: {booking_response.status_code}"
                 )
 
-            # Fetch body check approval status from booking-engagement dispatch
-            body_check_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
-            logger.info(f"Fetching body check status from: {body_check_url}")
-
-            body_check_response = await client.get(
-                body_check_url, headers={"Authorization": authorization}, timeout=5.0
-            )
-
-            if body_check_response.status_code == 200:
+            # Process body check response
+            if (
+                not isinstance(body_check_response, Exception)
+                and body_check_response.status_code == 200
+            ):
                 data = body_check_response.json()
                 if "data" in data:
                     body_check_approval_status = data["data"].get(
