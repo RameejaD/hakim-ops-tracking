@@ -557,82 +557,108 @@ async def get_booking_steps(
     try:
         import asyncio
 
+        from app.core.config import settings
+
+        CUSTOMER_MANAGMENT_BASE_URL = settings.CUSTOMER_MANAGMENT_BASE_URL
+
         # Use shorter timeout to avoid holding DB connection too long
         # These are supplementary calls - steps will still return if these fail
         async with httpx.AsyncClient(timeout=3.0) as client:
-            # Fetch booking data and body check status in parallel for better performance
-            booking_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+            # Step 1: Fetch dispatch data (includes booking with vehicle_id) and body check status in parallel
+            # This is much faster than calling the full /bookings/{id} endpoint
+            dispatch_url = (
+                f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}"
+            )
             body_check_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
 
             logger.info(
-                f"Fetching booking and body check data in parallel for {booking_id}"
+                f"Fetching dispatch and body check data in parallel for {booking_id}"
             )
 
-            # Make both requests in parallel
-            booking_task = client.get(
-                booking_url, headers={"Authorization": authorization}
+            dispatch_task = client.get(
+                dispatch_url, headers={"Authorization": authorization}
             )
             body_check_task = client.get(
                 body_check_url, headers={"Authorization": authorization}
             )
 
-            booking_response, body_check_response = await asyncio.gather(
-                booking_task, body_check_task, return_exceptions=True
+            dispatch_response, body_check_response = await asyncio.gather(
+                dispatch_task, body_check_task, return_exceptions=True
             )
 
-            # Process booking response
+            # Extract vehicle_id from dispatch's embedded booking
+            vehicle_id = None
             if (
-                not isinstance(booking_response, Exception)
-                and booking_response.status_code == 200
+                not isinstance(dispatch_response, Exception)
+                and dispatch_response.status_code == 200
             ):
-                booking_data = booking_response.json()
-                if "data" in booking_data:
-                    booking_data = booking_data["data"]
+                dispatch_data = dispatch_response.json()
+                if "data" in dispatch_data:
+                    dispatch_data = dispatch_data["data"]
 
-                # Get vehicle details directly from booking response (already enriched)
-                vehicle_data = booking_data.get("vehicle")
-                if vehicle_data:
-                    # Parse vin_verified_at if present
-                    vin_verified_at_parsed = None
-                    vin_verified_at_str = vehicle_data.get("vin_verified_at")
-                    if vin_verified_at_str:
-                        try:
-                            if isinstance(vin_verified_at_str, str):
-                                vin_verified_at_str = vin_verified_at_str.replace(
-                                    "Z", "+00:00"
-                                )
-                                vin_verified_at_parsed = datetime.fromisoformat(
-                                    vin_verified_at_str
-                                )
-                        except (ValueError, TypeError) as e:
-                            logger.debug(
-                                f"Failed to parse vin_verified_at: {vin_verified_at_str}, error: {e}"
+                dispatches = dispatch_data.get("dispatches", [])
+                if dispatches:
+                    latest_dispatch = dispatches[0]
+                    booking_data = latest_dispatch.get("booking", {})
+                    vehicle_id = booking_data.get("vehicle_id")
+                    logger.info(f"Got vehicle_id from dispatch: {vehicle_id}")
+
+            # Step 2: If we have vehicle_id, fetch vehicle details from customers-partners (fast endpoint)
+            if vehicle_id:
+                try:
+                    vehicle_url = f"{CUSTOMER_MANAGMENT_BASE_URL}/vehicles/{vehicle_id}"
+                    vehicle_response = await client.get(
+                        vehicle_url, headers={"Authorization": authorization}
+                    )
+
+                    if vehicle_response.status_code == 200:
+                        vehicle_resp = vehicle_response.json()
+                        vehicle_data = (
+                            vehicle_resp.get("data")
+                            if "data" in vehicle_resp
+                            else vehicle_resp
+                        )
+
+                        if vehicle_data:
+                            # Parse vin_verified_at if present
+                            vin_verified_at_parsed = None
+                            vin_verified_at_str = vehicle_data.get("vin_verified_at")
+                            if vin_verified_at_str:
+                                try:
+                                    if isinstance(vin_verified_at_str, str):
+                                        vin_verified_at_str = (
+                                            vin_verified_at_str.replace("Z", "+00:00")
+                                        )
+                                        vin_verified_at_parsed = datetime.fromisoformat(
+                                            vin_verified_at_str
+                                        )
+                                except (ValueError, TypeError) as e:
+                                    logger.debug(
+                                        f"Failed to parse vin_verified_at: {vin_verified_at_str}, error: {e}"
+                                    )
+
+                            vehicle_details = VehicleDetails(
+                                vehicle_id=str(vehicle_id),
+                                make=vehicle_data.get("make"),
+                                model=vehicle_data.get("model"),
+                                year=vehicle_data.get("year"),
+                                color=vehicle_data.get("color"),
+                                license_plate=vehicle_data.get("license_plate"),
+                                vin_s3_url=vehicle_data.get("vin_s3_url"),
+                                vin_signed_url=vehicle_data.get("vin_signed_url"),
+                                vin_verified=vehicle_data.get("vin_verified", False),
+                                vin_verified_at=vin_verified_at_parsed,
                             )
 
-                    vehicle_details = VehicleDetails(
-                        vehicle_id=str(
-                            vehicle_data.get("vehicle_id") or vehicle_data.get("id")
-                        ),
-                        make=vehicle_data.get("make"),
-                        model=vehicle_data.get("model"),
-                        year=vehicle_data.get("year"),
-                        color=vehicle_data.get("color"),
-                        license_plate=vehicle_data.get("license_plate"),
-                        vin_s3_url=vehicle_data.get("vin_s3_url"),
-                        vin_signed_url=vehicle_data.get("vin_signed_url"),
-                        vin_verified=vehicle_data.get("vin_verified", False),
-                        vin_verified_at=vin_verified_at_parsed,
-                    )
-
-                    logger.info(
-                        f"Got vehicle details for booking {booking_id}, vin_verified={vehicle_details.vin_verified}"
-                    )
-            elif isinstance(booking_response, Exception):
-                logger.warning(f"Failed to fetch booking data: {booking_response}")
-            else:
-                logger.warning(
-                    f"Failed to fetch booking data: {booking_response.status_code}"
-                )
+                            logger.info(
+                                f"Got vehicle details for booking {booking_id}, vin_verified={vehicle_details.vin_verified}"
+                            )
+                    else:
+                        logger.warning(
+                            f"Failed to fetch vehicle data: {vehicle_response.status_code}"
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to fetch vehicle details: {e}")
 
             # Process body check response
             if (
