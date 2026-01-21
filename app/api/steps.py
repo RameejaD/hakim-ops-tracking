@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.auth import get_current_user, get_current_user_with_auth
-from app.core.config import BOOKING_ENGAGEMENT_BASE_URL, CUSTOMER_MANAGMENT_BASE_URL
+from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
 from app.core.dependencies import get_user_language
 from app.core.translation_utils import raise_translated_error
 from app.services.step_service import get_step_service
@@ -101,7 +101,7 @@ class StepResponse(BaseModel):
 
 
 class VehicleDetails(BaseModel):
-    """Vehicle details for a booking."""
+    """Vehicle details for a booking including VIN verification status."""
 
     vehicle_id: Optional[str] = Field(None, description="Vehicle ID")
     make: Optional[str] = Field(None, description="Vehicle make/brand")
@@ -111,6 +111,14 @@ class VehicleDetails(BaseModel):
     license_plate: Optional[str] = Field(None, description="Vehicle license plate")
     vin_s3_url: Optional[str] = Field(None, description="VIN image S3 URL")
     vin_signed_url: Optional[str] = Field(None, description="VIN image signed URL")
+    # VIN verification status (permanent, per-vehicle)
+    vin_verified: bool = Field(
+        False,
+        description="Whether VIN has been verified by a driver. Once verified, stays verified for all future bookings.",
+    )
+    vin_verified_at: Optional[datetime] = Field(
+        None, description="Timestamp when VIN was verified"
+    )
 
 
 class BookingStepsResponse(BaseModel):
@@ -118,19 +126,8 @@ class BookingStepsResponse(BaseModel):
 
     booking_id: UUID = Field(..., description="Booking ID")
     vehicle_details: Optional[VehicleDetails] = Field(
-        None, description="Vehicle details for this booking"
-    )
-    vin_verified: bool = Field(
-        False, description="Whether VIN has been verified by driver"
-    )
-    vin_verification_status: Optional[str] = Field(
-        None, description="VIN verification status: pending, verified, or rejected"
-    )
-    vin_verified_at: Optional[datetime] = Field(
-        None, description="Timestamp when VIN was verified/rejected"
-    )
-    vin_rejection_reason: Optional[str] = Field(
-        None, description="Reason for VIN rejection (if rejected)"
+        None,
+        description="Vehicle details including VIN verification status. vin_verified=true means driver doesn't need to verify VIN.",
     )
     steps: List[StepResponse] = Field(..., description="List of workflow steps")
 
@@ -556,10 +553,6 @@ async def get_booking_steps(
     # Initialize response data
     body_check_approval_status = None
     vehicle_details = None
-    vin_verified = False
-    vin_verification_status = None
-    vin_verified_at = None
-    vin_rejection_reason = None
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -576,51 +569,50 @@ async def get_booking_steps(
                 if "data" in booking_data:
                     booking_data = booking_data["data"]
 
-                vehicle_id = booking_data.get("vehicle_id")
+                # Get vehicle details directly from booking response (already enriched)
+                vehicle_data = booking_data.get("vehicle")
+                if vehicle_data:
+                    # Parse vin_verified_at if present
+                    vin_verified_at_parsed = None
+                    vin_verified_at_str = vehicle_data.get("vin_verified_at")
+                    if vin_verified_at_str:
+                        try:
+                            if isinstance(vin_verified_at_str, str):
+                                vin_verified_at_str = vin_verified_at_str.replace(
+                                    "Z", "+00:00"
+                                )
+                                vin_verified_at_parsed = datetime.fromisoformat(
+                                    vin_verified_at_str
+                                )
+                        except (ValueError, TypeError) as e:
+                            logger.debug(
+                                f"Failed to parse vin_verified_at: {vin_verified_at_str}, error: {e}"
+                            )
 
-                # Fetch vehicle details from customers-partners if vehicle_id exists
-                if vehicle_id:
-                    vehicle_url = f"{CUSTOMER_MANAGMENT_BASE_URL}/vehicles/{vehicle_id}"
-                    logger.info(f"Fetching vehicle details from: {vehicle_url}")
-
-                    vehicle_response = await client.get(
-                        vehicle_url,
-                        headers={"Authorization": authorization},
-                        timeout=5.0,
+                    vehicle_details = VehicleDetails(
+                        vehicle_id=str(
+                            vehicle_data.get("vehicle_id") or vehicle_data.get("id")
+                        ),
+                        make=vehicle_data.get("make"),
+                        model=vehicle_data.get("model"),
+                        year=vehicle_data.get("year"),
+                        color=vehicle_data.get("color"),
+                        license_plate=vehicle_data.get("license_plate"),
+                        vin_s3_url=vehicle_data.get("vin_s3_url"),
+                        vin_signed_url=vehicle_data.get("vin_signed_url"),
+                        vin_verified=vehicle_data.get("vin_verified", False),
+                        vin_verified_at=vin_verified_at_parsed,
                     )
 
-                    if vehicle_response.status_code == 200:
-                        vehicle_data = vehicle_response.json()
-                        if "data" in vehicle_data:
-                            vehicle_data = vehicle_data["data"]
-
-                        if vehicle_data:
-                            vehicle_details = VehicleDetails(
-                                vehicle_id=str(
-                                    vehicle_data.get("vehicle_id")
-                                    or vehicle_data.get("id")
-                                ),
-                                make=vehicle_data.get("make"),
-                                model=vehicle_data.get("model"),
-                                year=vehicle_data.get("year"),
-                                color=vehicle_data.get("color"),
-                                license_plate=vehicle_data.get("license_plate"),
-                                vin_s3_url=vehicle_data.get("vin_s3_url"),
-                                vin_signed_url=vehicle_data.get("vin_signed_url"),
-                            )
-                            logger.info(
-                                f"Fetched vehicle details for booking {booking_id}"
-                            )
-                    else:
-                        logger.warning(
-                            f"Failed to fetch vehicle details: {vehicle_response.status_code}"
-                        )
+                    logger.info(
+                        f"Got vehicle details for booking {booking_id}, vin_verified={vehicle_details.vin_verified}"
+                    )
             else:
                 logger.warning(
                     f"Failed to fetch booking data: {booking_response.status_code}"
                 )
 
-            # Fetch body check approval status and VIN verification status from booking-engagement dispatch
+            # Fetch body check approval status from booking-engagement dispatch
             body_check_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
             logger.info(f"Fetching body check status from: {body_check_url}")
 
@@ -638,48 +630,6 @@ async def get_booking_steps(
                     body_check_approval_status = data.get("body_check_approval_status")
                 logger.info(
                     f"Extracted body_check_approval_status: {body_check_approval_status}"
-                )
-
-            # Fetch VIN verification status from dispatch
-            dispatch_url = (
-                f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}"
-            )
-            logger.info(f"Fetching dispatch data for VIN status from: {dispatch_url}")
-
-            dispatch_response = await client.get(
-                dispatch_url, headers={"Authorization": authorization}, timeout=5.0
-            )
-
-            if dispatch_response.status_code == 200:
-                dispatch_data = dispatch_response.json()
-                if "data" in dispatch_data:
-                    dispatch_data = dispatch_data["data"]
-
-                vin_verification_status = dispatch_data.get("vin_verification_status")
-                vin_verified_at_str = dispatch_data.get("vin_verified_at")
-                vin_rejection_reason = dispatch_data.get("vin_rejection_reason")
-                vin_verified = vin_verification_status == "verified"
-
-                # Parse vin_verified_at if it's a string
-                if vin_verified_at_str:
-                    try:
-                        # Handle ISO format datetime string (replace 'Z' with '+00:00' for Python compatibility)
-                        if isinstance(vin_verified_at_str, str):
-                            vin_verified_at_str = vin_verified_at_str.replace(
-                                "Z", "+00:00"
-                            )
-                            vin_verified_at = datetime.fromisoformat(
-                                vin_verified_at_str
-                            )
-                    except Exception:
-                        vin_verified_at = None
-
-                logger.info(
-                    f"VIN verification status for booking {booking_id}: {vin_verification_status}, verified: {vin_verified}"
-                )
-            else:
-                logger.warning(
-                    f"Failed to fetch dispatch data: {dispatch_response.status_code}"
                 )
 
     except Exception as e:
@@ -718,10 +668,6 @@ async def get_booking_steps(
     return BookingStepsResponse(
         booking_id=booking_id,
         vehicle_details=vehicle_details,
-        vin_verified=vin_verified,
-        vin_verification_status=vin_verification_status,
-        vin_verified_at=vin_verified_at,
-        vin_rejection_reason=vin_rejection_reason,
         steps=steps_list,
     )
 
