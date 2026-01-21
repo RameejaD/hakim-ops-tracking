@@ -557,9 +557,7 @@ async def get_booking_steps(
     try:
         import asyncio
 
-        from app.core.config import settings
-
-        CUSTOMER_MANAGMENT_BASE_URL = settings.CUSTOMER_MANAGMENT_BASE_URL
+        from app.core.config import CUSTOMER_MANAGMENT_BASE_URL
 
         # Use shorter timeout to avoid holding DB connection too long
         # These are supplementary calls - steps will still return if these fail
@@ -604,9 +602,10 @@ async def get_booking_steps(
                     logger.info(f"Got vehicle_id from dispatch: {vehicle_id}")
 
             # Step 2: If we have vehicle_id, fetch vehicle details from customers-partners (fast endpoint)
-            if vehicle_id:
+            if vehicle_id and CUSTOMER_MANAGMENT_BASE_URL:
                 try:
                     vehicle_url = f"{CUSTOMER_MANAGMENT_BASE_URL}/vehicles/{vehicle_id}"
+                    logger.info(f"Fetching vehicle details from: {vehicle_url}")
                     vehicle_response = await client.get(
                         vehicle_url, headers={"Authorization": authorization}
                     )
