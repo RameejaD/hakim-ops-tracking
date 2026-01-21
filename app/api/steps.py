@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.auth import get_current_user, get_current_user_with_auth
-from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+from app.core.config import BOOKING_ENGAGEMENT_BASE_URL, CUSTOMER_MANAGMENT_BASE_URL
 from app.core.dependencies import get_user_language
 from app.core.translation_utils import raise_translated_error
 from app.services.step_service import get_step_service
@@ -98,6 +98,41 @@ class StepResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class VehicleDetails(BaseModel):
+    """Vehicle details for a booking."""
+
+    vehicle_id: Optional[str] = Field(None, description="Vehicle ID")
+    make: Optional[str] = Field(None, description="Vehicle make/brand")
+    model: Optional[str] = Field(None, description="Vehicle model")
+    year: Optional[int] = Field(None, description="Vehicle year")
+    color: Optional[str] = Field(None, description="Vehicle color")
+    license_plate: Optional[str] = Field(None, description="Vehicle license plate")
+    vin_s3_url: Optional[str] = Field(None, description="VIN image S3 URL")
+    vin_signed_url: Optional[str] = Field(None, description="VIN image signed URL")
+
+
+class BookingStepsResponse(BaseModel):
+    """Response schema for booking steps with vehicle details and VIN verification status."""
+
+    booking_id: UUID = Field(..., description="Booking ID")
+    vehicle_details: Optional[VehicleDetails] = Field(
+        None, description="Vehicle details for this booking"
+    )
+    vin_verified: bool = Field(
+        False, description="Whether VIN has been verified by driver"
+    )
+    vin_verification_status: Optional[str] = Field(
+        None, description="VIN verification status: pending, verified, or rejected"
+    )
+    vin_verified_at: Optional[datetime] = Field(
+        None, description="Timestamp when VIN was verified/rejected"
+    )
+    vin_rejection_reason: Optional[str] = Field(
+        None, description="Reason for VIN rejection (if rejected)"
+    )
+    steps: List[StepResponse] = Field(..., description="List of workflow steps")
 
 
 class StepSummaryResponse(BaseModel):
@@ -504,39 +539,97 @@ def get_dynamic_display_name(
 
 @router.get(
     "/bookings/{booking_id}/steps",
-    response_model=List[StepResponse],
+    response_model=BookingStepsResponse,
     summary="Get all steps for a booking",
-    description="Retrieve all workflow steps for a booking in order.",
+    description="Retrieve all workflow steps for a booking in order, including vehicle details and VIN verification status.",
 )
 async def get_booking_steps(
     booking_id: UUID,
     db: AsyncSession = Depends(get_db),
     user_auth: tuple = Depends(get_current_user_with_auth),
 ):
-    """Get all steps for a booking with dynamic display names."""
+    """Get all steps for a booking with dynamic display names, vehicle details, and VIN verification status."""
     current_user, authorization = user_auth
     service = get_step_service(db)
     steps = await service.get_steps(booking_id)
 
-    # Fetch body check approval status from booking-engagement
+    # Initialize response data
     body_check_approval_status = None
+    vehicle_details = None
+    vin_verified = False
+    vin_verification_status = None
+    vin_verified_at = None
+    vin_rejection_reason = None
+
     try:
-        async with httpx.AsyncClient() as client:
-            # Call booking-engagement to get body check approval status
-            url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
-            logger.info(f"Fetching body check status from: {url}")
-            logger.info(
-                f"Authorization header present: {bool(authorization)}, header length: {len(authorization) if authorization else 0}"
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            # Fetch booking data to get vehicle_id and dispatch VIN verification status
+            booking_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+            logger.info(f"Fetching booking data from: {booking_url}")
+
+            booking_response = await client.get(
+                booking_url, headers={"Authorization": authorization}
             )
-            response = await client.get(
-                url, headers={"Authorization": authorization}, timeout=5.0
+
+            if booking_response.status_code == 200:
+                booking_data = booking_response.json()
+                if "data" in booking_data:
+                    booking_data = booking_data["data"]
+
+                vehicle_id = booking_data.get("vehicle_id")
+
+                # Fetch vehicle details from customers-partners if vehicle_id exists
+                if vehicle_id:
+                    vehicle_url = f"{CUSTOMER_MANAGMENT_BASE_URL}/vehicles/{vehicle_id}"
+                    logger.info(f"Fetching vehicle details from: {vehicle_url}")
+
+                    vehicle_response = await client.get(
+                        vehicle_url,
+                        headers={"Authorization": authorization},
+                        timeout=5.0,
+                    )
+
+                    if vehicle_response.status_code == 200:
+                        vehicle_data = vehicle_response.json()
+                        if "data" in vehicle_data:
+                            vehicle_data = vehicle_data["data"]
+
+                        if vehicle_data:
+                            vehicle_details = VehicleDetails(
+                                vehicle_id=str(
+                                    vehicle_data.get("vehicle_id")
+                                    or vehicle_data.get("id")
+                                ),
+                                make=vehicle_data.get("make"),
+                                model=vehicle_data.get("model"),
+                                year=vehicle_data.get("year"),
+                                color=vehicle_data.get("color"),
+                                license_plate=vehicle_data.get("license_plate"),
+                                vin_s3_url=vehicle_data.get("vin_s3_url"),
+                                vin_signed_url=vehicle_data.get("vin_signed_url"),
+                            )
+                            logger.info(
+                                f"Fetched vehicle details for booking {booking_id}"
+                            )
+                    else:
+                        logger.warning(
+                            f"Failed to fetch vehicle details: {vehicle_response.status_code}"
+                        )
+            else:
+                logger.warning(
+                    f"Failed to fetch booking data: {booking_response.status_code}"
+                )
+
+            # Fetch body check approval status and VIN verification status from booking-engagement dispatch
+            body_check_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+            logger.info(f"Fetching body check status from: {body_check_url}")
+
+            body_check_response = await client.get(
+                body_check_url, headers={"Authorization": authorization}, timeout=5.0
             )
-            logger.info(
-                f"Body check status response: status={response.status_code}, body={response.text[:200]}"
-            )
-            if response.status_code == 200:
-                data = response.json()
-                # Handle both wrapped and direct response formats
+
+            if body_check_response.status_code == 200:
+                data = body_check_response.json()
                 if "data" in data:
                     body_check_approval_status = data["data"].get(
                         "body_check_approval_status"
@@ -546,13 +639,55 @@ async def get_booking_steps(
                 logger.info(
                     f"Extracted body_check_approval_status: {body_check_approval_status}"
                 )
-    except Exception as e:
-        logger.warning(
-            f"Failed to fetch body check approval status for booking {booking_id}: {e}"
-        )
-        # Continue without approval status
 
-    return [
+            # Fetch VIN verification status from dispatch
+            dispatch_url = (
+                f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}"
+            )
+            logger.info(f"Fetching dispatch data for VIN status from: {dispatch_url}")
+
+            dispatch_response = await client.get(
+                dispatch_url, headers={"Authorization": authorization}, timeout=5.0
+            )
+
+            if dispatch_response.status_code == 200:
+                dispatch_data = dispatch_response.json()
+                if "data" in dispatch_data:
+                    dispatch_data = dispatch_data["data"]
+
+                vin_verification_status = dispatch_data.get("vin_verification_status")
+                vin_verified_at_str = dispatch_data.get("vin_verified_at")
+                vin_rejection_reason = dispatch_data.get("vin_rejection_reason")
+                vin_verified = vin_verification_status == "verified"
+
+                # Parse vin_verified_at if it's a string
+                if vin_verified_at_str:
+                    try:
+                        # Handle ISO format datetime string (replace 'Z' with '+00:00' for Python compatibility)
+                        if isinstance(vin_verified_at_str, str):
+                            vin_verified_at_str = vin_verified_at_str.replace(
+                                "Z", "+00:00"
+                            )
+                            vin_verified_at = datetime.fromisoformat(
+                                vin_verified_at_str
+                            )
+                    except Exception:
+                        vin_verified_at = None
+
+                logger.info(
+                    f"VIN verification status for booking {booking_id}: {vin_verification_status}, verified: {vin_verified}"
+                )
+            else:
+                logger.warning(
+                    f"Failed to fetch dispatch data: {dispatch_response.status_code}"
+                )
+
+    except Exception as e:
+        logger.warning(f"Failed to fetch additional data for booking {booking_id}: {e}")
+        # Continue with whatever data we have
+
+    # Build steps list
+    steps_list = [
         StepResponse(
             step_id=s.step_id,
             booking_id=s.booking_id,
@@ -579,6 +714,16 @@ async def get_booking_steps(
         )
         for s in steps
     ]
+
+    return BookingStepsResponse(
+        booking_id=booking_id,
+        vehicle_details=vehicle_details,
+        vin_verified=vin_verified,
+        vin_verification_status=vin_verification_status,
+        vin_verified_at=vin_verified_at,
+        vin_rejection_reason=vin_rejection_reason,
+        steps=steps_list,
+    )
 
 
 @router.get(
