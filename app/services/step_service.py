@@ -91,6 +91,7 @@ class StepService:
                 step_order=step_config["order"],
                 status=StepStatus.PENDING.value,
                 driver_id=driver_id,
+                actor=step_config.get("actor"),
                 step_data={
                     "requires_approval": step_config.get("requires_approval", False)
                 },
@@ -188,6 +189,7 @@ class StepService:
                 step_order=step_config["order"],
                 status=step_status,
                 driver_id=driver_id,
+                actor=step_config.get("actor"),
                 step_data={
                     "requires_approval": step_config.get("requires_approval", False)
                 },
@@ -290,6 +292,7 @@ class StepService:
                 step_order=step_config["order"],
                 status=StepStatus.PENDING.value,  # All PENDING
                 driver_id=driver_id,
+                actor=step_config.get("actor"),
                 step_data={
                     "requires_approval": step_config.get("requires_approval", False)
                 },
@@ -637,6 +640,10 @@ class StepService:
         if step.step_name == "drive_to_location":
             await self._send_driver_arrived_sms(booking_id)
 
+        # Handle valet delivery to service center
+        if step.step_name == "deliver_to_service_center":
+            await self._handle_valet_delivery_to_sc(booking_id)
+
         # Automatically start the next step when available and still pending
         # Exception: fix_car step must be started manually by driver
         if next_step and next_step.status == StepStatus.PENDING.value:
@@ -958,6 +965,61 @@ class StepService:
 
         except Exception as e:
             logger.error(f"Failed to send driver arrived SMS: {e}", exc_info=True)
+
+    async def _handle_valet_delivery_to_sc(self, booking_id: UUID) -> None:
+        """
+        Handle valet delivery to service center step completion.
+        Updates booking status and emits event to notify SC.
+        """
+        try:
+            import httpx
+            from app.core.config import settings
+
+            # Get booking details from booking-engagement service
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                booking_response = await client.get(
+                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+                )
+                if booking_response.status_code != 200:
+                    logger.warning(
+                        f"Failed to fetch booking {booking_id} for valet delivery handling"
+                    )
+                    return
+
+                booking_data = booking_response.json()
+                if "data" in booking_data:
+                    booking_data = booking_data["data"]
+
+                # Verify this is a valet booking
+                routing_option = booking_data.get("routing_option")
+                if routing_option != "hakim_valet":
+                    logger.info(
+                        f"Skipping valet delivery handling - not a valet booking (routing_option={routing_option})"
+                    )
+                    return
+
+                # Update booking status to driver_delivered_to_sc
+                update_response = await client.patch(
+                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}/status",
+                    json={"status": "driver_delivered_to_sc"},
+                )
+
+                if update_response.status_code != 200:
+                    logger.error(
+                        f"Failed to update booking status for valet delivery: {update_response.text}"
+                    )
+                    return
+
+                logger.info(
+                    f"Updated booking {booking_id} status to driver_delivered_to_sc"
+                )
+
+                # Emit event to notify service center
+                # The event emission will be handled by the booking-engagement service
+                # when the status is updated via the PATCH endpoint above
+
+        except Exception as e:
+            logger.error(f"Failed to handle valet delivery to SC: {e}", exc_info=True)
 
     async def _send_driver_en_route_sms(self, booking_id: UUID) -> None:
         """Send SMS notification when driver starts driving to customer."""
