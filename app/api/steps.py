@@ -92,6 +92,10 @@ class StepResponse(BaseModel):
     completed_at: Optional[datetime]
     driver_id: UUID
     metadata: Optional[dict]
+    actor: str = Field(
+        ...,
+        description="Who performs this step: driver, service_center, customer, admin, etc.",
+    )
     requires_approval: bool = False
     created_at: datetime
     updated_at: datetime
@@ -413,6 +417,7 @@ async def initialize_steps(
                 else False,
                 created_at=s.created_at,
                 updated_at=s.updated_at,
+                actor=s.actor or "driver",  # Default to "driver" if not set
             )
             for s in steps
         ]
@@ -704,6 +709,7 @@ async def get_booking_steps(
             else False,
             created_at=s.created_at,
             updated_at=s.updated_at,
+            actor=s.actor or "driver",  # Default to "driver" if not set
         )
         for s in steps
     ]
@@ -806,6 +812,7 @@ async def get_current_step(
         else False,
         created_at=step.created_at,
         updated_at=step.updated_at,
+        actor=step.actor or "driver",  # Default to "driver" if not set
     )
 
 
@@ -960,6 +967,7 @@ async def update_step(
             else False,
             created_at=step.created_at,
             updated_at=step.updated_at,
+            actor=step.actor,
         )
 
     except ValueError as e:
@@ -1061,6 +1069,7 @@ async def update_step_metadata(
             else False,
             created_at=step.created_at,
             updated_at=step.updated_at,
+            actor=step.actor or "driver",  # Default to "driver" if not set
         )
 
     except ValueError as e:
