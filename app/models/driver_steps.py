@@ -137,35 +137,58 @@ SERVICE_TYPE_STEPS = {
     ],
     ServiceType.HAKIM_VALET: [
         # Quotation steps inserted here if price_mode = "contact_call_centre"
-        {"order": 1, "name": "drive_to_location", "display_name": "Drive to Location"},
+        # Driver Phase 1: Pickup & Deliver to SC
+        {
+            "order": 1,
+            "name": "drive_to_location",
+            "display_name": "Drive to Location",
+            "actor": "driver",
+        },
         {
             "order": 2,
             "name": "check_car",
             "display_name": "Check Car",
             "requires_approval": True,
+            "actor": "driver",
         },
         {
             "order": 3,
             "name": "deliver_to_service_center",
             "display_name": "Deliver to Service Center",
+            "actor": "driver",
         },
-        {"order": 4, "name": "inspect_car", "display_name": "Inspect Car"},
+        # SC Phase: Service at SC
+        {
+            "order": 4,
+            "name": "inspect_car",
+            "display_name": "Inspect Car",
+            "actor": "service_center",
+        },
         # Additional quotation step may be inserted here for additional work
-        {"order": 5, "name": "fix_car", "display_name": "Fix Car"},
+        {
+            "order": 5,
+            "name": "fix_car",
+            "display_name": "Fix Car",
+            "actor": "service_center",
+        },
+        # Driver Phase 2: Return to Customer
         {
             "order": 6,
             "name": "return_vehicle",
             "display_name": "Return Vehicle",
+            "actor": "driver",
         },
         {
             "order": 7,
             "name": "payment_collection",
             "display_name": "Payment Collection",
+            "actor": "driver",
         },
         {
             "order": 8,
             "name": "car_delivered_confirmation",
             "display_name": "Car Delivery",
+            "actor": "driver",
         },
     ],
     ServiceType.TOWING: [
@@ -341,6 +364,11 @@ class DriverStep(Base):
         JSONB,
         nullable=True,
         comment="Step-specific data: images, prices, notes, location",
+    )
+    actor: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
+        comment="Who performs this step: driver, service_center, customer, etc.",
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
