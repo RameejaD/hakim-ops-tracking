@@ -645,12 +645,19 @@ class StepService:
             await self._handle_valet_delivery_to_sc(booking_id)
 
         # Automatically start the next step when available and still pending
-        # Exception: fix_car step must be started manually by driver
+        # Exceptions: some steps must be started manually by driver (do not auto-start)
         if next_step and next_step.status == StepStatus.PENDING.value:
-            # Skip auto-start for fix_car - driver must start it manually
-            if next_step.step_name == "fix_car":
+            manual_start_steps = {
+                "fix_car",
+                "towing",
+                "payment_collection",
+                "car_delivered_confirmation",
+            }
+            # Skip auto-start for manual steps
+            if next_step.step_name in manual_start_steps:
                 logger.info(
-                    "Skipping auto-start for fix_car step - driver must start manually after body checking is complete"
+                    "Skipping auto-start for %s step - must be started manually",
+                    next_step.step_name,
                 )
             else:
                 try:
