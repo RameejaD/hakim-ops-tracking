@@ -291,6 +291,32 @@ async def handle_first_step_start(
                     f"Failed to start dispatch for booking {booking_id}: "
                     f"{response.status_code} - {response.text}"
                 )
+                # If booking-engagement rejects the start (e.g., too early for scheduled,
+                # wrong dispatch status, not assigned, etc.), return that as a client error
+                # instead of masking it as OPS_E003 (500).
+                if 400 <= response.status_code < 500:
+                    message = None
+                    try:
+                        data = response.json()
+                        if isinstance(data, dict):
+                            if isinstance(data.get("detail"), str):
+                                message = data["detail"]
+                            elif isinstance(data.get("message"), str):
+                                message = data["message"]
+                            elif isinstance(data.get("error"), dict):
+                                err = data["error"]
+                                if isinstance(err.get("message"), str):
+                                    message = err["message"]
+                                elif err.get("details") is not None:
+                                    message = str(err.get("details"))
+                    except Exception:
+                        message = None
+
+                    raise HTTPException(
+                        status_code=response.status_code,
+                        detail=message or "Cannot start service at this time.",
+                    )
+
                 await raise_translated_error(
                     "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
                 )
