@@ -650,8 +650,6 @@ class StepService:
             manual_start_steps = {
                 "fix_car",
                 "towing",
-                "payment_collection",
-                "car_delivered_confirmation",
             }
             # Skip auto-start for manual steps
             if next_step.step_name in manual_start_steps:
