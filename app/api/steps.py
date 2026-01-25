@@ -967,7 +967,7 @@ async def update_step(
             else False,
             created_at=step.created_at,
             updated_at=step.updated_at,
-            actor=step.actor,
+            actor=step.actor or "driver",  # Default to "driver" if not set
         )
 
     except ValueError as e:
