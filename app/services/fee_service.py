@@ -185,6 +185,36 @@ class FeeDetailsService:
                             }
                         )
 
+                # Add inspection fee if present and greater than 0
+                inspection_fee_amount = quote_data.get("inspection_fee_amount")
+                if inspection_fee_amount is not None:
+                    inspection_fee_float = float(inspection_fee_amount)
+                    if inspection_fee_float > 0:
+                        fee_items.append(
+                            {
+                                "name": "Inspection Fee",
+                                "description": "Inspection fee",
+                                "price": inspection_fee_float,
+                                "type": "service",
+                                "addons": [],
+                            }
+                        )
+
+                # Add transportation fee if present and greater than 0
+                transportation_fee_amount = quote_data.get("transportation_fee_amount")
+                if transportation_fee_amount is not None:
+                    transportation_fee_float = float(transportation_fee_amount)
+                    if transportation_fee_float > 0:
+                        fee_items.append(
+                            {
+                                "name": "Transportation Fee",
+                                "description": "Transportation fee",
+                                "price": transportation_fee_float,
+                                "type": "service",
+                                "addons": [],
+                            }
+                        )
+
                 # Calculate subtotal (sum of all items including nested addons)
                 def calculate_item_total(item: Dict) -> float:
                     """Calculate total for an item including its addons."""
