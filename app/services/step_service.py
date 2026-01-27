@@ -657,6 +657,39 @@ class StepService:
                     "Skipping auto-start for %s step - must be started manually",
                     next_step.step_name,
                 )
+            # For valet bookings, return_vehicle should only start when SC marks car as ready
+            elif next_step.step_name == "return_vehicle":
+                # Check if this is a valet booking and if car_ready_for_pickup is completed
+                car_ready = await self._check_car_ready_for_pickup(booking_id)
+                if car_ready is True:
+                    # Car is ready (or not a valet booking) - proceed with auto-start
+                    try:
+                        await asyncio.sleep(0.2)
+                        logger.info(
+                            f"Auto-starting next step: {next_step.step_name} (order {next_step.step_order}) "
+                            f"for booking {booking_id} (car ready or not valet booking)"
+                        )
+                        await self.start_step(
+                            booking_id=booking_id,
+                            step_id=next_step.step_id,
+                            actor_id=actor_id,
+                            actor_role=actor_role,
+                        )
+                    except ValueError as exc:
+                        logger.warning(
+                            "Failed to auto-start next step %s for booking %s: %s",
+                            next_step.step_name,
+                            booking_id,
+                            exc,
+                        )
+                else:
+                    # Car not ready yet (or error checking) - don't auto-start
+                    # Be conservative: only auto-start when we're certain car is ready
+                    logger.info(
+                        f"Skipping auto-start for return_vehicle step - car not ready for pickup yet "
+                        f"(or error checking) for booking {booking_id}. "
+                        f"Car ready status: {car_ready}"
+                    )
             else:
                 try:
                     # Add a small delay before auto-starting next step to ensure
@@ -970,6 +1003,58 @@ class StepService:
 
         except Exception as e:
             logger.error(f"Failed to send driver arrived SMS: {e}", exc_info=True)
+
+    async def _check_car_ready_for_pickup(self, booking_id: UUID) -> Optional[bool]:
+        """
+        Check if car is ready for pickup for valet bookings.
+
+        Returns:
+            True if car is ready (or not a valet booking) - allows auto-start
+            False if valet booking but car not ready yet - prevents auto-start
+            None if error checking - prevents auto-start (conservative approach)
+        """
+        try:
+            import httpx
+            from app.core.config import settings
+
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                booking_response = await client.get(
+                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+                )
+                if booking_response.status_code != 200:
+                    logger.warning(
+                        f"Failed to fetch booking {booking_id} for car ready check"
+                    )
+                    return None  # Error checking - prevent auto-start (conservative)
+
+                booking_data = booking_response.json()
+                if "data" in booking_data:
+                    booking_data = booking_data["data"]
+
+                # Check if this is a valet booking
+                routing_option = booking_data.get("routing_option")
+                if routing_option != "hakim_valet":
+                    # Not a valet booking - allow auto-start
+                    return True
+
+                # For valet bookings, check sc_workflow_state
+                sc_workflow_state = booking_data.get("sc_workflow_state", {})
+                car_ready_step = sc_workflow_state.get("car_ready_for_pickup", {})
+                car_ready_status = car_ready_step.get("status", "pending")
+
+                if car_ready_status == "completed":
+                    # Car is ready - allow auto-start
+                    return True
+                else:
+                    # Car not ready yet - don't auto-start
+                    return False
+
+        except Exception as e:
+            logger.error(
+                f"Failed to check car ready for pickup for booking {booking_id}: {e}",
+                exc_info=True,
+            )
+            return None  # Error checking - prevent auto-start (conservative)
 
     async def _handle_valet_delivery_to_sc(self, booking_id: UUID) -> None:
         """
