@@ -157,35 +157,23 @@ SERVICE_TYPE_STEPS = {
             "display_name": "Deliver to Service Center",
             "actor": "driver",
         },
-        # SC Phase: Service at SC
+        # NOTE: inspect_car and fix_car are NOT driver steps
+        # They are handled by service center via sc_workflow_state (not in driver_steps table)
+        # Driver Phase 2: Return to Customer (after SC completes service)
         {
             "order": 4,
-            "name": "inspect_car",
-            "display_name": "Inspect Car",
-            "actor": "service_center",
-        },
-        # Additional quotation step may be inserted here for additional work
-        {
-            "order": 5,
-            "name": "fix_car",
-            "display_name": "Fix Car",
-            "actor": "service_center",
-        },
-        # Driver Phase 2: Return to Customer
-        {
-            "order": 6,
             "name": "return_vehicle",
             "display_name": "Return Vehicle",
             "actor": "driver",
         },
         {
-            "order": 7,
+            "order": 5,
             "name": "payment_collection",
             "display_name": "Payment Collection",
             "actor": "driver",
         },
         {
-            "order": 8,
+            "order": 6,
             "name": "car_delivered_confirmation",
             "display_name": "Car Delivery",
             "actor": "driver",
