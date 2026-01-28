@@ -5,7 +5,7 @@ REST API endpoints for driver step management.
 import logging
 from typing import Optional, List
 from uuid import UUID
-from datetime import datetime
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -21,6 +21,8 @@ from app.services.step_service import get_step_service
 from app.services.fee_service import get_fee_service
 from app.models.driver_steps import ServiceType
 from app.events import ActorRole
+from app.events.publisher import publish_event
+from app.events.schemas import EventType, LocationCoordinates
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,36 @@ class UpdateStepRequest(BaseModel):
     action: str = Field(..., description="Action: start, complete, skip")
     metadata: Optional[StepMetadataUpdate] = Field(None, description="Step metadata")
     reason: Optional[str] = Field(None, description="Reason (required for skip)")
+
+
+class ReportCustomerAvailabilityRequest(BaseModel):
+    """Request to report customer availability status."""
+
+    is_available: bool = Field(
+        ..., description="Whether customer is available at location"
+    )
+    note: Optional[str] = Field(
+        None, description="Driver notes about customer availability"
+    )
+    wait_time_minutes: Optional[int] = Field(
+        None, ge=0, description="How long driver waited (in minutes)"
+    )
+    contact_attempts: int = Field(
+        default=0, ge=0, description="Number of contact attempts made"
+    )
+    next_action: Optional[str] = Field(
+        None, description="Recommended next action: reschedule, cancel, wait"
+    )
+
+
+class ReportCustomerAvailabilityResponse(BaseModel):
+    """Response for customer availability report."""
+
+    success: bool = Field(..., description="Whether the report was successful")
+    message: str = Field(..., description="Response message")
+    event_emitted: bool = Field(
+        ..., description="Whether an event was emitted (only for not available)"
+    )
 
 
 class StepResponse(BaseModel):
@@ -1242,4 +1274,200 @@ async def get_fee_details(
         )
         await raise_translated_error(
             "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@router.post(
+    "/bookings/{booking_id}/report-customer-availability",
+    response_model=ReportCustomerAvailabilityResponse,
+    summary="Report customer availability at location",
+    description="Driver reports whether customer is available at the location. If customer is not available, emits CUSTOMER_NOT_AVAILABLE event to customer and admin.",
+)
+async def report_customer_availability(
+    booking_id: UUID,
+    request: ReportCustomerAvailabilityRequest,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
+):
+    """
+    Report customer availability status.
+
+    When driver arrives at location and checks customer availability:
+    - If customer is available: Returns success (no event needed)
+    - If customer is not available: Emits CUSTOMER_NOT_AVAILABLE event to customer and admin
+
+    The event includes:
+    - Booking reference ID
+    - Driver ID
+    - Location coordinates (from booking pickup location)
+    - Notes, wait time, contact attempts
+    - Recommended next action
+    """
+    current_user, authorization = user_auth
+    driver_id = UUID(current_user.get("sub"))
+    actor_role = get_actor_role(current_user)
+
+    # Verify user is a driver
+    if actor_role not in [ActorRole.DRIVER, ActorRole.TECHNICIAN, ActorRole.TOW_DRIVER]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only drivers can report customer availability",
+        )
+
+    try:
+        # Fetch booking details from booking-engagement service
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            booking_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+            booking_response = await client.get(
+                booking_url,
+                headers={"Authorization": authorization} if authorization else {},
+                timeout=5.0,
+            )
+
+            if booking_response.status_code != 200:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Booking {booking_id} not found",
+                )
+
+            booking_data = booking_response.json()
+            if "data" in booking_data:
+                booking_data = booking_data["data"]
+
+            reference_id = booking_data.get("reference_id", "")
+            user_id = booking_data.get("user_id")
+            if not user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Booking missing user_id",
+                )
+
+            # Get location coordinates from booking
+            # Try pickup_location first, then fallback to coordinates fields
+            location_coords = None
+            pickup_location = booking_data.get("pickup_location")
+            if pickup_location:
+                if isinstance(pickup_location, dict):
+                    lat = pickup_location.get("latitude") or pickup_location.get("lat")
+                    lng = pickup_location.get("longitude") or pickup_location.get("lng")
+                    if lat is not None and lng is not None:
+                        location_coords = LocationCoordinates(
+                            latitude=lat, longitude=lng
+                        )
+                elif hasattr(pickup_location, "latitude") and hasattr(
+                    pickup_location, "longitude"
+                ):
+                    location_coords = LocationCoordinates(
+                        latitude=pickup_location.latitude,
+                        longitude=pickup_location.longitude,
+                    )
+
+            # Fallback to direct coordinates fields
+            if not location_coords:
+                lat = booking_data.get("pickup_latitude") or booking_data.get(
+                    "latitude"
+                )
+                lng = booking_data.get("pickup_longitude") or booking_data.get(
+                    "longitude"
+                )
+                if lat is not None and lng is not None:
+                    location_coords = LocationCoordinates(latitude=lat, longitude=lng)
+
+            # If still no coordinates, try to get from latest location update
+            if not location_coords:
+                try:
+                    from app.services.location_service import LocationService
+
+                    location_service = LocationService(db)
+                    latest_location = await location_service.get_latest_location(
+                        booking_id
+                    )
+                    if latest_location and latest_location.current_location:
+                        loc = latest_location.current_location
+                        location_coords = LocationCoordinates(
+                            latitude=loc.get("latitude", 0.0),
+                            longitude=loc.get("longitude", 0.0),
+                        )
+                except Exception as e:
+                    logger.warning(
+                        f"Could not fetch location from location service: {e}"
+                    )
+
+            # Default to (0, 0) if still no coordinates (shouldn't happen in practice)
+            if not location_coords:
+                logger.warning(
+                    f"No location coordinates found for booking {booking_id}, using default"
+                )
+                location_coords = LocationCoordinates(latitude=0.0, longitude=0.0)
+
+        # If customer is available, just return success (no event needed)
+        if request.is_available:
+            return ReportCustomerAvailabilityResponse(
+                success=True,
+                message="Customer availability reported successfully",
+                event_emitted=False,
+            )
+
+        # Customer is not available - emit CUSTOMER_NOT_AVAILABLE event
+        # Override default admin-only behavior to include customer room
+        target_rooms = [
+            f"booking:{booking_id}:customer",  # Customer needs to know
+            "admin:dashboard:bookings",  # Admin needs to know
+        ]
+
+        # Add company room if booking has company_id
+        company_id = booking_data.get("company_id")
+        if company_id:
+            try:
+                company_uuid = (
+                    UUID(company_id) if isinstance(company_id, str) else company_id
+                )
+                target_rooms.append(f"company:{company_uuid}:bookings")
+            except (ValueError, TypeError):
+                logger.warning(f"Invalid company_id format: {company_id}")
+
+        # Emit the event
+        event_success = await publish_event(
+            event_type=EventType.CUSTOMER_NOT_AVAILABLE,
+            booking_id=booking_id,
+            actor_id=driver_id,
+            actor_role=actor_role,
+            data={
+                "reference_id": reference_id,
+                "driver_id": str(driver_id),
+                "location": {
+                    "latitude": location_coords.latitude,
+                    "longitude": location_coords.longitude,
+                },
+                "reported_at": datetime.now(timezone.utc).isoformat(),
+                "wait_time_minutes": request.wait_time_minutes,
+                "contact_attempts": request.contact_attempts,
+                "notes": request.note,
+                "next_action": request.next_action,
+            },
+            target_rooms=target_rooms,
+        )
+
+        if not event_success:
+            logger.error(
+                f"Failed to emit CUSTOMER_NOT_AVAILABLE event for booking {booking_id}"
+            )
+
+        return ReportCustomerAvailabilityResponse(
+            success=True,
+            message="Customer not available reported. Event sent to customer and admin.",
+            event_emitted=True,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            f"Error reporting customer availability for booking {booking_id}: {e}",
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to report customer availability: {str(e)}",
         )

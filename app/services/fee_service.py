@@ -9,7 +9,7 @@ from uuid import UUID
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+from app.core.config import BOOKING_ENGAGEMENT_BASE_URL, CUSTOMER_MANAGMENT_BASE_URL
 
 logger = logging.getLogger(__name__)
 
@@ -140,11 +140,41 @@ class FeeDetailsService:
 
                 # Add services with nested addons
                 for service in quote_data.get("services", []):
+                    service_catalogue_id = service.get("service_catalogue_id")
+                    # Default service name (fallback if fetch fails)
                     service_name = (
-                        f"Service {service.get('service_catalogue_id', 'N/A')}"
+                        f"Service {service_catalogue_id}"
+                        if service_catalogue_id
+                        else "Service"
                     )
-                    # Try to get service name from catalog if available
-                    # For now, use a generic name
+
+                    # Fetch service name from service catalog
+                    if service_catalogue_id:
+                        try:
+                            async with httpx.AsyncClient(timeout=5.0) as catalog_client:
+                                catalog_response = await catalog_client.get(
+                                    f"{CUSTOMER_MANAGMENT_BASE_URL}/service-catalog/by-id/{service_catalogue_id}",
+                                    headers={"Authorization": authorization},
+                                )
+                                if catalog_response.status_code == 200:
+                                    catalog_result = catalog_response.json()
+                                    # Extract data field (may be list or dict)
+                                    catalog_data = catalog_result.get("data")
+                                    if (
+                                        isinstance(catalog_data, list)
+                                        and len(catalog_data) > 0
+                                    ):
+                                        catalog_data = catalog_data[0]
+                                    if isinstance(catalog_data, dict):
+                                        catalog_name = catalog_data.get("name")
+                                        if catalog_name:
+                                            service_name = catalog_name
+                        except Exception as e:
+                            logger.warning(
+                                f"Failed to fetch service catalog name for {service_catalogue_id}: {e}"
+                            )
+                            # Keep default service_name with UUID
+
                     service_total = service.get("total_amount")
                     if service_total is not None:
                         # Collect addons for this service
