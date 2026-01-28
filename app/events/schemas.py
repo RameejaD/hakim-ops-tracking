@@ -74,6 +74,7 @@ class ActorRole(str, Enum):
     CUSTOMER = "customer"
     DRIVER = "driver"
     TECHNICIAN = "technician"
+    EMERGENCY_TECHNICIAN = "emergency_technician"
     TOW_DRIVER = "tow_driver"
     ADMIN = "admin"
     SYSTEM = "system"
