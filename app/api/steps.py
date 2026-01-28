@@ -1030,13 +1030,13 @@ async def update_step(
             step_to_check = await service._get_step(booking_id, step_id)
             is_first_step = step_to_check.step_order == 1
 
-            # If driver is starting fix_car, warn/block if body check photos are not yet approved
-            if step_to_check.step_name == "fix_car":
+            # If driver is starting fix_car or towing, warn/block if body check photos are not yet approved
+            if step_to_check.step_name in ("fix_car", "towing"):
                 try:
                     async with httpx.AsyncClient() as client:
                         url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
                         logger.info(
-                            f"[update_step] Validating body check approval before starting fix_car, url={url}"
+                            f"[update_step] Validating body check approval before starting {step_to_check.step_name}, url={url}"
                         )
                         resp = await client.get(
                             url,
@@ -1046,7 +1046,7 @@ async def update_step(
                             timeout=5.0,
                         )
                         logger.info(
-                            f"[update_step] Body check status for fix_car: status={resp.status_code}, body={resp.text[:200]}"
+                            f"[update_step] Body check status for {step_to_check.step_name}: status={resp.status_code}, body={resp.text[:200]}"
                         )
                         if resp.status_code == 200:
                             data = resp.json()
@@ -1060,10 +1060,15 @@ async def update_step(
                             if body_status != "approved":
                                 # Photos are either not submitted, still submitted (pending), or rejected.
                                 # Return a 400 so driver app can show a warning toast.
-                                # We do this BEFORE starting fix_car so no state is changed.
+                                # We do this BEFORE starting the step so no state is changed.
+                                step_display_name = (
+                                    "Fix Car"
+                                    if step_to_check.step_name == "fix_car"
+                                    else "Towing"
+                                )
                                 detail = (
-                                    "Cannot start Fix Car: body check photos are not yet approved by the customer. "
-                                    "Please wait for the customer to approve the body check before starting repairs."
+                                    f"Cannot start {step_display_name}: body check photos are not yet approved by the customer. "
+                                    "Please wait for the customer to approve the body check before proceeding."
                                 )
                                 raise HTTPException(
                                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -1072,7 +1077,7 @@ async def update_step(
                         else:
                             # If we cannot verify, just log and continue (fail-open)
                             logger.warning(
-                                f"[update_step] Failed to validate body check status before fix_car "
+                                f"[update_step] Failed to validate body check status before {step_to_check.step_name} "
                                 f"for booking {booking_id}: HTTP {resp.status_code}"
                             )
                 except HTTPException:
@@ -1081,7 +1086,7 @@ async def update_step(
                 except Exception as e:
                     # Network or parsing error – log and continue without blocking
                     logger.warning(
-                        f"[update_step] Error checking body check approval before fix_car for booking {booking_id}: {e}",
+                        f"[update_step] Error checking body check approval before {step_to_check.step_name} for booking {booking_id}: {e}",
                         exc_info=True,
                     )
 
