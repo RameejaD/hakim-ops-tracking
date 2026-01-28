@@ -110,6 +110,22 @@ class ReportCustomerAvailabilityResponse(BaseModel):
     )
 
 
+class InternalCompleteStepRequest(BaseModel):
+    """Internal request to complete a step using driver's personnel_id."""
+
+    driver_personnel_id: UUID = Field(
+        ..., description="Driver's personnel ID to use as actor_id"
+    )
+    customer_received_at: Optional[str] = Field(
+        None,
+        description="ISO timestamp when customer confirmed receipt (bypasses HTTP check)",
+    )
+    dispatch_id: Optional[UUID] = Field(
+        None,
+        description="Dispatch ID to use for auto-completing dispatch (avoids authorization issues)",
+    )
+
+
 class StepResponse(BaseModel):
     """Response schema for a single step."""
 
@@ -872,6 +888,104 @@ async def get_current_step(
         updated_at=step.updated_at,
         actor=step.actor or "driver",  # Default to "driver" if not set
     )
+
+
+@router.post(
+    "/bookings/{booking_id}/steps/{step_id}/internal/complete",
+    response_model=StepResponse,
+    summary="Internal endpoint to complete car_delivered_confirmation step",
+    description="Internal endpoint called by booking-engagement to auto-complete car_delivered_confirmation step after customer confirms receipt. Uses driver's personnel_id as actor.",
+    tags=["Driver Steps"],
+)
+async def internal_complete_step(
+    booking_id: UUID,
+    step_id: UUID,
+    request: InternalCompleteStepRequest,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+):
+    """
+    Internal endpoint to complete car_delivered_confirmation step.
+    Called by booking-engagement after customer confirms car receipt.
+    Uses driver's personnel_id as actor_id to complete the step.
+    """
+    current_user, authorization = user_auth
+    service = get_step_service(db)
+
+    logger.info(
+        f"[INTERNAL_COMPLETE_STEP] Received request to complete step "
+        f"booking_id={booking_id}, step_id={step_id}, "
+        f"driver_personnel_id={request.driver_personnel_id}, "
+        f"user_id={current_user.get('sub') if current_user else None}"
+    )
+
+    # Use driver's personnel_id as actor_id
+    actor_id = request.driver_personnel_id
+    actor_role = ActorRole.DRIVER
+
+    try:
+        # Parse customer_received_at if provided
+        customer_received_at_dt = None
+        if request.customer_received_at:
+            customer_received_at_dt = datetime.fromisoformat(
+                request.customer_received_at.replace("Z", "+00:00")
+            )
+
+        # Complete the step - this will verify customer_received_at is set
+        step = await service.complete_step(
+            booking_id=booking_id,
+            step_id=step_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            metadata=None,
+            authorization=authorization,
+            customer_received_at=customer_received_at_dt,
+            dispatch_id=request.dispatch_id,
+        )
+
+        logger.info(
+            f"Internal completion of car_delivered_confirmation step successful "
+            f"booking_id={booking_id}, step_id={step_id}, driver_personnel_id={actor_id}"
+        )
+
+        return StepResponse(
+            step_id=step.step_id,
+            booking_id=step.booking_id,
+            service_type=step.service_type,
+            step_name=step.step_name,
+            step_display_name=step.step_display_name,
+            step_order=step.step_order,
+            status=step.status,
+            started_at=step.started_at,
+            completed_at=step.completed_at,
+            driver_id=step.driver_id,
+            metadata=step.step_data,
+            actor=actor_role.value,
+            requires_approval=step.step_data.get("requires_approval", False)
+            if step.step_data
+            else False,
+            created_at=step.created_at,
+            updated_at=step.updated_at,
+        )
+    except ValueError as e:
+        logger.error(
+            f"Validation error completing step: {e} "
+            f"booking_id={booking_id}, step_id={step_id}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except Exception as e:
+        logger.error(
+            f"Error completing step internally: {e} "
+            f"booking_id={booking_id}, step_id={step_id}",
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to complete step: {str(e)}",
+        )
 
 
 @router.patch(
