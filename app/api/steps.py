@@ -884,6 +884,61 @@ async def update_step(
             step_to_check = await service._get_step(booking_id, step_id)
             is_first_step = step_to_check.step_order == 1
 
+            # If driver is starting fix_car, warn/block if body check photos are not yet approved
+            if step_to_check.step_name == "fix_car":
+                try:
+                    async with httpx.AsyncClient() as client:
+                        url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+                        logger.info(
+                            f"[update_step] Validating body check approval before starting fix_car, url={url}"
+                        )
+                        resp = await client.get(
+                            url,
+                            headers={"Authorization": authorization}
+                            if authorization
+                            else {},
+                            timeout=5.0,
+                        )
+                        logger.info(
+                            f"[update_step] Body check status for fix_car: status={resp.status_code}, body={resp.text[:200]}"
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            if "data" in data:
+                                body_status = data["data"].get(
+                                    "body_check_approval_status"
+                                )
+                            else:
+                                body_status = data.get("body_check_approval_status")
+
+                            if body_status != "approved":
+                                # Photos are either not submitted, still submitted (pending), or rejected.
+                                # Return a 400 so driver app can show a warning toast.
+                                # We do this BEFORE starting fix_car so no state is changed.
+                                detail = (
+                                    "Cannot start Fix Car: body check photos are not yet approved by the customer. "
+                                    "Please wait for the customer to approve the body check before starting repairs."
+                                )
+                                raise HTTPException(
+                                    status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=detail,
+                                )
+                        else:
+                            # If we cannot verify, just log and continue (fail-open)
+                            logger.warning(
+                                f"[update_step] Failed to validate body check status before fix_car "
+                                f"for booking {booking_id}: HTTP {resp.status_code}"
+                            )
+                except HTTPException:
+                    # Re-raise HTTPException so FastAPI returns it to the client
+                    raise
+                except Exception as e:
+                    # Network or parsing error – log and continue without blocking
+                    logger.warning(
+                        f"[update_step] Error checking body check approval before fix_car for booking {booking_id}: {e}",
+                        exc_info=True,
+                    )
+
             step = await service.start_step(
                 booking_id=booking_id,
                 step_id=step_id,
