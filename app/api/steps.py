@@ -250,6 +250,32 @@ class FeeDetailsResponse(BaseModel):
     currency: str = Field(default="IQD", description="Currency code")
 
 
+class BatchFeeDetailsRequest(BaseModel):
+    """Request for batch fee details (multiple bookings)."""
+
+    booking_ids: List[UUID] = Field(
+        ..., min_length=1, description="List of booking IDs (min 1)"
+    )
+
+
+class BatchFeeDetailsFailedItem(BaseModel):
+    """One failed booking in batch fee details."""
+
+    booking_id: UUID = Field(..., description="Booking ID that failed")
+    error: str = Field(..., description="Error message")
+
+
+class BatchFeeDetailsResponse(BaseModel):
+    """Response for batch fee details."""
+
+    fee_details: List[FeeDetailsResponse] = Field(
+        default_factory=list, description="Fee details per booking"
+    )
+    failed: List[BatchFeeDetailsFailedItem] = Field(
+        default_factory=list, description="Bookings that failed to fetch"
+    )
+
+
 # =============================================================================
 # Helper Functions
 # =============================================================================
@@ -1405,39 +1431,13 @@ async def get_fee_details(
             booking_id=booking_id, authorization=authorization
         )
 
-        # Convert fee breakdown items based on type
-        def convert_item(item):
-            """Convert item dict to appropriate FeeBreakdownItem type."""
-            item_type = item.get("type", "service")
-
-            if item_type == "part":
-                return PartFeeItem(**item)
-            elif item_type == "service":
-                # Convert addons if present
-                addons_data = item.get("addons", [])
-                addons = (
-                    [AddonFeeItem(**addon) for addon in addons_data]
-                    if addons_data
-                    else []
-                )
-                service_data = {**item, "addons": addons}
-                return ServiceFeeItem(**service_data)
-            else:
-                # Fallback to service for unknown types
-                addons_data = item.get("addons", [])
-                addons = (
-                    [AddonFeeItem(**addon) for addon in addons_data]
-                    if addons_data
-                    else []
-                )
-                service_data = {**item, "addons": addons, "type": "service"}
-                return ServiceFeeItem(**service_data)
-
         return FeeDetailsResponse(
             booking_id=fee_details["booking_id"],
             quotation_id=fee_details.get("quotation_id"),
             price_mode=fee_details["price_mode"],
-            fee_breakdown=[convert_item(item) for item in fee_details["fee_breakdown"]],
+            fee_breakdown=[
+                _convert_fee_item(item) for item in fee_details["fee_breakdown"]
+            ],
             subtotal=fee_details["subtotal"],
             total=fee_details["total"],
             currency=fee_details.get("currency", "IQD"),
@@ -1454,6 +1454,76 @@ async def get_fee_details(
         await raise_translated_error(
             "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+
+
+def _convert_fee_item(item: dict):
+    """Convert item dict to FeeBreakdownItem (service or part)."""
+    item_type = item.get("type", "service")
+    if item_type == "part":
+        return PartFeeItem(**item)
+    addons_data = item.get("addons", [])
+    addons = [AddonFeeItem(**addon) for addon in addons_data] if addons_data else []
+    service_data = {**item, "addons": addons}
+    if item_type != "service":
+        service_data["type"] = "service"
+    return ServiceFeeItem(**service_data)
+
+
+@router.post(
+    "/bookings/batch/fee-details",
+    response_model=BatchFeeDetailsResponse,
+    summary="Get fee details for multiple bookings (batch)",
+    description="Get unified fee details for payment collection for multiple bookings. Same as single fee-details per booking. Returns success per booking and failed list for any that could not be fetched.",
+)
+async def get_batch_fee_details(
+    request: BatchFeeDetailsRequest,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
+):
+    """
+    Get fee details for multiple bookings.
+
+    For each booking_id, returns the same structure as GET /bookings/{booking_id}/fee-details.
+    Use this to show fee breakdown for batch payment (e.g. company paying for multiple bookings).
+    """
+    current_user, authorization = user_auth
+    fee_service = get_fee_service(db=db)
+    fee_details_list = []
+    failed_list = []
+
+    for booking_id in request.booking_ids:
+        try:
+            fd = await fee_service.get_fee_details(
+                booking_id=booking_id, authorization=authorization
+            )
+            fee_details_list.append(
+                FeeDetailsResponse(
+                    booking_id=fd["booking_id"],
+                    quotation_id=fd.get("quotation_id"),
+                    price_mode=fd["price_mode"],
+                    fee_breakdown=[
+                        _convert_fee_item(item) for item in fd["fee_breakdown"]
+                    ],
+                    subtotal=fd["subtotal"],
+                    total=fd["total"],
+                    currency=fd.get("currency", "IQD"),
+                )
+            )
+        except (ValueError, Exception) as e:
+            logger.warning(
+                "Failed to fetch fee details for booking %s: %s",
+                booking_id,
+                str(e),
+            )
+            failed_list.append(
+                BatchFeeDetailsFailedItem(booking_id=booking_id, error=str(e))
+            )
+
+    return BatchFeeDetailsResponse(
+        fee_details=fee_details_list,
+        failed=failed_list,
+    )
 
 
 @router.post(
