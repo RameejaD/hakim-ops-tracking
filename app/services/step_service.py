@@ -634,6 +634,44 @@ class StepService:
         # Get next step info
         next_step = await self._get_next_step(booking_id, step.step_order)
 
+        # When driver completes return_vehicle and next step is payment_collection but payment is not COD
+        # (customer already paid online), auto-complete payment_collection so the workflow advances.
+        # The last step (car_delivered_confirmation) and dispatch complete only when customer triggers "car received".
+        if (
+            step.step_name == "return_vehicle"
+            and next_step
+            and next_step.step_name == "payment_collection"
+            and authorization
+        ):
+            payment_method = await self._fetch_payment_method_from_dispatch(
+                booking_id, authorization
+            )
+            if payment_method and str(payment_method).lower() != "cod":
+                payment_step = next_step
+                prev_payment_status = payment_step.status
+                payment_step.status = StepStatus.COMPLETED.value
+                if not payment_step.started_at:
+                    payment_step.started_at = datetime.now(timezone.utc)
+                payment_step.completed_at = datetime.now(timezone.utc)
+                payment_step.step_data = {
+                    **(payment_step.step_data or {}),
+                    "auto_completed_reason": "Customer already paid online (non-COD)",
+                }
+                await self.db.commit()
+                await self.db.refresh(payment_step)
+                await self._publish_step_event(
+                    step=payment_step,
+                    previous_status=prev_payment_status,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                )
+                logger.info(
+                    f"Auto-completed payment_collection for booking {booking_id} (payment_method={payment_method})"
+                )
+                next_step = await self._get_next_step(
+                    booking_id, payment_step.step_order
+                )
+
         # Publish event
         await self._publish_step_event(
             step=step,
@@ -655,6 +693,7 @@ class StepService:
 
         # Automatically start the next step when available and still pending
         # Exceptions: some steps must be started manually by driver (do not auto-start)
+        # car_delivered_confirmation: auto-start when return_vehicle completes (e.g. non-COD) so it shows in_progress; completion when customer triggers "car received".
         if next_step and next_step.status == StepStatus.PENDING.value:
             manual_start_steps = {
                 "fix_car",
@@ -974,6 +1013,34 @@ class StepService:
             .limit(1)
         )
         return result.scalars().first()
+
+    async def _fetch_payment_method_from_dispatch(
+        self, booking_id: UUID, authorization: Optional[str]
+    ) -> Optional[str]:
+        """Fetch payment_method from booking-engagement dispatch for this booking."""
+        try:
+            import httpx
+            from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+
+            headers = {"Authorization": authorization} if authorization else {}
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}"
+                resp = await client.get(url, headers=headers)
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                if "data" in data:
+                    data = data["data"]
+                dispatches = data.get("dispatches", [])
+                if not dispatches:
+                    return None
+                booking = dispatches[0].get("booking", {})
+                return booking.get("payment_method")
+        except Exception as e:
+            logger.warning(
+                f"Failed to fetch payment_method for booking {booking_id}: {e}"
+            )
+            return None
 
     async def _send_driver_arrived_sms(self, booking_id: UUID) -> None:
         """Send SMS notification when driver arrives at customer location."""

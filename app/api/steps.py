@@ -632,6 +632,9 @@ async def get_booking_steps(
     # Initialize response data
     body_check_approval_status = None
     vehicle_details = None
+    payment_method = (
+        None  # From booking; used to skip payment_collection when paid online
+    )
 
     try:
         import asyncio
@@ -678,7 +681,10 @@ async def get_booking_steps(
                     latest_dispatch = dispatches[0]
                     booking_data = latest_dispatch.get("booking", {})
                     vehicle_id = booking_data.get("vehicle_id")
-                    logger.info(f"Got vehicle_id from dispatch: {vehicle_id}")
+                    payment_method = booking_data.get("payment_method")
+                    logger.info(
+                        f"Got vehicle_id from dispatch: {vehicle_id}, payment_method: {payment_method}"
+                    )
 
             # Step 2: If we have vehicle_id, fetch vehicle details from customers-partners (fast endpoint)
             if vehicle_id and CUSTOMER_MANAGMENT_BASE_URL:
@@ -757,6 +763,13 @@ async def get_booking_steps(
     except Exception as e:
         logger.warning(f"Failed to fetch additional data for booking {booking_id}: {e}")
         # Continue with whatever data we have
+
+    # Skip payment_collection step when payment is not COD (e.g. customer paid online after inspection)
+    if payment_method and str(payment_method).lower() != "cod":
+        steps = [s for s in steps if s.step_name != "payment_collection"]
+        logger.info(
+            f"Skipping payment_collection step for booking {booking_id} (payment_method={payment_method})"
+        )
 
     # Build steps list
     steps_list = [
