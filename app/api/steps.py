@@ -250,6 +250,32 @@ class FeeDetailsResponse(BaseModel):
     currency: str = Field(default="IQD", description="Currency code")
 
 
+class BatchFeeDetailsRequest(BaseModel):
+    """Request for batch fee details (multiple bookings)."""
+
+    booking_ids: List[UUID] = Field(
+        ..., min_length=1, description="List of booking IDs (min 1)"
+    )
+
+
+class BatchFeeDetailsFailedItem(BaseModel):
+    """One failed booking in batch fee details."""
+
+    booking_id: UUID = Field(..., description="Booking ID that failed")
+    error: str = Field(..., description="Error message")
+
+
+class BatchFeeDetailsResponse(BaseModel):
+    """Response for batch fee details."""
+
+    fee_details: List[FeeDetailsResponse] = Field(
+        default_factory=list, description="Fee details per booking"
+    )
+    failed: List[BatchFeeDetailsFailedItem] = Field(
+        default_factory=list, description="Bookings that failed to fetch"
+    )
+
+
 # =============================================================================
 # Helper Functions
 # =============================================================================
@@ -632,6 +658,9 @@ async def get_booking_steps(
     # Initialize response data
     body_check_approval_status = None
     vehicle_details = None
+    payment_method = (
+        None  # From booking; used to skip payment_collection when paid online
+    )
 
     try:
         import asyncio
@@ -678,7 +707,10 @@ async def get_booking_steps(
                     latest_dispatch = dispatches[0]
                     booking_data = latest_dispatch.get("booking", {})
                     vehicle_id = booking_data.get("vehicle_id")
-                    logger.info(f"Got vehicle_id from dispatch: {vehicle_id}")
+                    payment_method = booking_data.get("payment_method")
+                    logger.info(
+                        f"Got vehicle_id from dispatch: {vehicle_id}, payment_method: {payment_method}"
+                    )
 
             # Step 2: If we have vehicle_id, fetch vehicle details from customers-partners (fast endpoint)
             if vehicle_id and CUSTOMER_MANAGMENT_BASE_URL:
@@ -757,6 +789,13 @@ async def get_booking_steps(
     except Exception as e:
         logger.warning(f"Failed to fetch additional data for booking {booking_id}: {e}")
         # Continue with whatever data we have
+
+    # Skip payment_collection step when payment is not COD (e.g. customer paid online after inspection)
+    if payment_method and str(payment_method).lower() != "cod":
+        steps = [s for s in steps if s.step_name != "payment_collection"]
+        logger.info(
+            f"Skipping payment_collection step for booking {booking_id} (payment_method={payment_method})"
+        )
 
     # Build steps list
     steps_list = [
@@ -1112,6 +1151,53 @@ async def update_step(
                 )
 
         elif request.action == "complete":
+            # Valet: deliver_to_service_center must not complete until body check is approved
+            step_to_complete = await service._get_step(booking_id, step_id)
+            if step_to_complete.step_name == "deliver_to_service_center":
+                try:
+                    async with httpx.AsyncClient() as client:
+                        url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+                        resp = await client.get(
+                            url,
+                            headers={"Authorization": authorization}
+                            if authorization
+                            else {},
+                            timeout=5.0,
+                        )
+                        if resp.status_code != 200:
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    "Cannot verify body check status. "
+                                    "Please ensure the customer has approved the body check before completing delivery."
+                                ),
+                            )
+                        data = resp.json()
+                        body_status = data.get("data", {}).get(
+                            "body_check_approval_status"
+                        ) or data.get("body_check_approval_status")
+                        if body_status != "approved":
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    "Cannot complete Deliver to Service Center: "
+                                    "body check must be approved by the customer first."
+                                ),
+                            )
+                except HTTPException:
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        f"[update_step] Error checking body check before completing deliver_to_service_center for {booking_id}: {e}"
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "Cannot verify body check status. "
+                            "Please ensure the customer has approved the body check before completing delivery."
+                        ),
+                    )
+
             step = await service.complete_step(
                 booking_id=booking_id,
                 step_id=step_id,
@@ -1345,39 +1431,13 @@ async def get_fee_details(
             booking_id=booking_id, authorization=authorization
         )
 
-        # Convert fee breakdown items based on type
-        def convert_item(item):
-            """Convert item dict to appropriate FeeBreakdownItem type."""
-            item_type = item.get("type", "service")
-
-            if item_type == "part":
-                return PartFeeItem(**item)
-            elif item_type == "service":
-                # Convert addons if present
-                addons_data = item.get("addons", [])
-                addons = (
-                    [AddonFeeItem(**addon) for addon in addons_data]
-                    if addons_data
-                    else []
-                )
-                service_data = {**item, "addons": addons}
-                return ServiceFeeItem(**service_data)
-            else:
-                # Fallback to service for unknown types
-                addons_data = item.get("addons", [])
-                addons = (
-                    [AddonFeeItem(**addon) for addon in addons_data]
-                    if addons_data
-                    else []
-                )
-                service_data = {**item, "addons": addons, "type": "service"}
-                return ServiceFeeItem(**service_data)
-
         return FeeDetailsResponse(
             booking_id=fee_details["booking_id"],
             quotation_id=fee_details.get("quotation_id"),
             price_mode=fee_details["price_mode"],
-            fee_breakdown=[convert_item(item) for item in fee_details["fee_breakdown"]],
+            fee_breakdown=[
+                _convert_fee_item(item) for item in fee_details["fee_breakdown"]
+            ],
             subtotal=fee_details["subtotal"],
             total=fee_details["total"],
             currency=fee_details.get("currency", "IQD"),
@@ -1394,6 +1454,76 @@ async def get_fee_details(
         await raise_translated_error(
             "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+
+
+def _convert_fee_item(item: dict):
+    """Convert item dict to FeeBreakdownItem (service or part)."""
+    item_type = item.get("type", "service")
+    if item_type == "part":
+        return PartFeeItem(**item)
+    addons_data = item.get("addons", [])
+    addons = [AddonFeeItem(**addon) for addon in addons_data] if addons_data else []
+    service_data = {**item, "addons": addons}
+    if item_type != "service":
+        service_data["type"] = "service"
+    return ServiceFeeItem(**service_data)
+
+
+@router.post(
+    "/bookings/batch/fee-details",
+    response_model=BatchFeeDetailsResponse,
+    summary="Get fee details for multiple bookings (batch)",
+    description="Get unified fee details for payment collection for multiple bookings. Same as single fee-details per booking. Returns success per booking and failed list for any that could not be fetched.",
+)
+async def get_batch_fee_details(
+    request: BatchFeeDetailsRequest,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
+):
+    """
+    Get fee details for multiple bookings.
+
+    For each booking_id, returns the same structure as GET /bookings/{booking_id}/fee-details.
+    Use this to show fee breakdown for batch payment (e.g. company paying for multiple bookings).
+    """
+    current_user, authorization = user_auth
+    fee_service = get_fee_service(db=db)
+    fee_details_list = []
+    failed_list = []
+
+    for booking_id in request.booking_ids:
+        try:
+            fd = await fee_service.get_fee_details(
+                booking_id=booking_id, authorization=authorization
+            )
+            fee_details_list.append(
+                FeeDetailsResponse(
+                    booking_id=fd["booking_id"],
+                    quotation_id=fd.get("quotation_id"),
+                    price_mode=fd["price_mode"],
+                    fee_breakdown=[
+                        _convert_fee_item(item) for item in fd["fee_breakdown"]
+                    ],
+                    subtotal=fd["subtotal"],
+                    total=fd["total"],
+                    currency=fd.get("currency", "IQD"),
+                )
+            )
+        except (ValueError, Exception) as e:
+            logger.warning(
+                "Failed to fetch fee details for booking %s: %s",
+                booking_id,
+                str(e),
+            )
+            failed_list.append(
+                BatchFeeDetailsFailedItem(booking_id=booking_id, error=str(e))
+            )
+
+    return BatchFeeDetailsResponse(
+        fee_details=fee_details_list,
+        failed=failed_list,
+    )
 
 
 @router.post(

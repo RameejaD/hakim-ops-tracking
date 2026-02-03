@@ -1,6 +1,7 @@
 """
 Service for fetching fee details for driver payment collection.
 Handles both show_price (fixed) and contact_call_centre (quote-based) scenarios.
+When customer rejected inspection (contact_call_centre), returns only inspection + transport fees.
 """
 
 import logging
@@ -12,6 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import BOOKING_ENGAGEMENT_BASE_URL, CUSTOMER_MANAGMENT_BASE_URL
 
 logger = logging.getLogger(__name__)
+
+# Fee item names that are charged when inspection is rejected (only inspection + transport)
+INSPECTION_REJECTED_FEE_NAMES = frozenset(
+    {"Inspection Fee", "Transportation Fee", "Transportation"}
+)
 
 
 class FeeDetailsService:
@@ -78,6 +84,21 @@ class FeeDetailsService:
                     fee_details = await self._get_fee_details_from_quotation(
                         quotation_id, authorization
                     )
+                    # When customer rejected inspection, overall_status is "Rejected" (or "Cancelled");
+                    # they only pay inspection fee + transportation fee
+                    # GET booking returns overall_status (not status)
+                    raw_status = booking_data.get("status") or booking_data.get(
+                        "overall_status"
+                    )
+                    booking_status = (raw_status or "").strip().lower()
+                    logger.info(
+                        f"[fee-details] booking_id={booking_id} quotation_id={quotation_id} "
+                        f"raw_status={raw_status!r} normalized={booking_status!r}"
+                    )
+                    if booking_status in ("cancelled", "rejected"):
+                        fee_details = self._filter_fee_to_inspection_and_transport(
+                            fee_details
+                        )
                 else:
                     # Use fixed price from booking
                     fee_details = await self._get_fee_details_from_booking(
@@ -98,6 +119,45 @@ class FeeDetailsService:
         except Exception as e:
             logger.error(f"Error fetching fee details: {e}", exc_info=True)
             raise
+
+    def _filter_fee_to_inspection_and_transport(self, fee_details: Dict) -> Dict:
+        """
+        When booking is cancelled or rejected (customer rejected inspection), return only
+        inspection fee + transportation fee. Mutates and returns fee_details.
+        """
+        breakdown = fee_details.get("fee_breakdown", [])
+        allowed = [
+            item
+            for item in breakdown
+            if item.get("name", "").strip() in INSPECTION_REJECTED_FEE_NAMES
+        ]
+        if not allowed:
+            allowed = [
+                item
+                for item in breakdown
+                if "inspection" in (item.get("name") or "").lower()
+                or "transport" in (item.get("name") or "").lower()
+            ]
+        if not allowed:
+            logger.warning(
+                "Booking cancelled/rejected (inspection rejected) but no inspection/transport fee in breakdown"
+            )
+            return fee_details
+
+        def _item_total(item: Dict) -> float:
+            total = float(item.get("price", 0))
+            for addon in item.get("addons") or []:
+                total += float(addon.get("price", 0))
+            return total
+
+        subtotal = sum(_item_total(item) for item in allowed)
+        fee_details["fee_breakdown"] = allowed
+        fee_details["subtotal"] = round(subtotal, 2)
+        fee_details["total"] = round(subtotal, 2)
+        logger.info(
+            f"Booking cancelled/rejected (inspection rejected): fee-details restricted to inspection + transport only (subtotal={subtotal})"
+        )
+        return fee_details
 
     async def _get_fee_details_from_quotation(
         self, quotation_id: UUID, authorization: str
