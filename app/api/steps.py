@@ -1125,6 +1125,53 @@ async def update_step(
                 )
 
         elif request.action == "complete":
+            # Valet: deliver_to_service_center must not complete until body check is approved
+            step_to_complete = await service._get_step(booking_id, step_id)
+            if step_to_complete.step_name == "deliver_to_service_center":
+                try:
+                    async with httpx.AsyncClient() as client:
+                        url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+                        resp = await client.get(
+                            url,
+                            headers={"Authorization": authorization}
+                            if authorization
+                            else {},
+                            timeout=5.0,
+                        )
+                        if resp.status_code != 200:
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    "Cannot verify body check status. "
+                                    "Please ensure the customer has approved the body check before completing delivery."
+                                ),
+                            )
+                        data = resp.json()
+                        body_status = data.get("data", {}).get(
+                            "body_check_approval_status"
+                        ) or data.get("body_check_approval_status")
+                        if body_status != "approved":
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    "Cannot complete Deliver to Service Center: "
+                                    "body check must be approved by the customer first."
+                                ),
+                            )
+                except HTTPException:
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        f"[update_step] Error checking body check before completing deliver_to_service_center for {booking_id}: {e}"
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "Cannot verify body check status. "
+                            "Please ensure the customer has approved the body check before completing delivery."
+                        ),
+                    )
+
             step = await service.complete_step(
                 booking_id=booking_id,
                 step_id=step_id,
