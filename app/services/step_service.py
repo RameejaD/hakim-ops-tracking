@@ -689,7 +689,9 @@ class StepService:
 
         # Handle valet delivery to service center
         if step.step_name == "deliver_to_service_center":
-            await self._handle_valet_delivery_to_sc(booking_id)
+            await self._handle_valet_delivery_to_sc(
+                booking_id, authorization=authorization
+            )
 
         # Automatically start the next step when available and still pending
         # Exceptions: some steps must be started manually by driver (do not auto-start)
@@ -1146,23 +1148,37 @@ class StepService:
             )
             return None  # Error checking - prevent auto-start (conservative)
 
-    async def _handle_valet_delivery_to_sc(self, booking_id: UUID) -> None:
+    async def _handle_valet_delivery_to_sc(
+        self, booking_id: UUID, authorization: Optional[str] = None
+    ) -> None:
         """
         Handle valet delivery to service center step completion.
-        Updates booking status and emits event to notify SC.
+
+        Calls booking-engagement's dedicated valet delivery endpoint, which
+        emits valet.delivered_to_sc so the service center is notified.
+        No new booking status is introduced.
         """
         try:
             import httpx
             from app.core.config import settings
 
+            headers = {}
+            if authorization:
+                headers["Authorization"] = (
+                    authorization
+                    if authorization.startswith("Bearer ")
+                    else f"Bearer {authorization}"
+                )
+
             # Get booking details from booking-engagement service
             async with httpx.AsyncClient(timeout=10.0) as client:
                 booking_response = await client.get(
-                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}",
+                    headers=headers,
                 )
                 if booking_response.status_code != 200:
                     logger.warning(
-                        f"Failed to fetch booking {booking_id} for valet delivery handling"
+                        f"Failed to fetch booking {booking_id} for valet delivery handling: {booking_response.status_code}"
                     )
                     return
 
@@ -1178,25 +1194,21 @@ class StepService:
                     )
                     return
 
-                # Update booking status to driver_delivered_to_sc
-                update_response = await client.patch(
-                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}/status",
-                    json={"status": "driver_delivered_to_sc"},
+                # Call valet delivery endpoint (booking-engagement emits valet.delivered_to_sc)
+                resp = await client.post(
+                    f"{settings.BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}/valet/delivered-to-service-center",
+                    headers=headers,
                 )
 
-                if update_response.status_code != 200:
+                if resp.status_code != 200:
                     logger.error(
-                        f"Failed to update booking status for valet delivery: {update_response.text}"
+                        f"Failed to mark valet delivery for booking {booking_id}: {resp.status_code} {resp.text}"
                     )
                     return
 
                 logger.info(
-                    f"Updated booking {booking_id} status to driver_delivered_to_sc"
+                    f"Marked valet delivery to service center for booking {booking_id}"
                 )
-
-                # Emit event to notify service center
-                # The event emission will be handled by the booking-engagement service
-                # when the status is updated via the PATCH endpoint above
 
         except Exception as e:
             logger.error(f"Failed to handle valet delivery to SC: {e}", exc_info=True)
