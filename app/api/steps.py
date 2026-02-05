@@ -1585,7 +1585,10 @@ async def report_customer_availability(
                 booking_data = booking_data["data"]
 
             reference_id = booking_data.get("reference_id", "")
-            user_id = booking_data.get("user_id")
+            # Booking-engagement detailed response has user_id inside user object, not at top level
+            user_id = booking_data.get("user_id") or (
+                booking_data.get("user") or {}
+            ).get("user_id")
             if not user_id:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
