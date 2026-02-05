@@ -5,6 +5,7 @@ When customer rejected inspection (contact_call_centre), returns only inspection
 """
 
 import logging
+import math
 from typing import Optional, Dict
 from uuid import UUID
 
@@ -18,6 +19,13 @@ logger = logging.getLogger(__name__)
 INSPECTION_REJECTED_FEE_NAMES = frozenset(
     {"Inspection Fee", "Transportation Fee", "Transportation"}
 )
+
+
+def _round_up_to_nearest_50(amount: float) -> float:
+    """Round up to the next multiple of 50 (matches booking-engagement round_to_nearest_50)."""
+    if amount <= 0:
+        return 0.0
+    return math.ceil(amount / 50.0) * 50.0
 
 
 class FeeDetailsService:
@@ -208,7 +216,8 @@ class FeeDetailsService:
                         else "Service"
                     )
 
-                    # Fetch service name from service catalog
+                    # Fetch service name and addon names from service catalog
+                    addon_names_by_id: dict[str, str] = {}
                     if service_catalogue_id:
                         try:
                             async with httpx.AsyncClient(timeout=5.0) as catalog_client:
@@ -229,22 +238,73 @@ class FeeDetailsService:
                                         catalog_name = catalog_data.get("name")
                                         if catalog_name:
                                             service_name = catalog_name
+                                # Fetch addons for this service to resolve addon names
+                                addons_response = await catalog_client.get(
+                                    f"{CUSTOMER_MANAGMENT_BASE_URL}/service-catalog/{service_catalogue_id}/addons",
+                                    headers={"Authorization": authorization},
+                                )
+                                if addons_response.status_code == 200:
+                                    addons_list_resp = addons_response.json()
+                                    addons_raw = (
+                                        addons_list_resp.get("data", [])
+                                        if isinstance(addons_list_resp, dict)
+                                        else addons_list_resp
+                                    )
+                                    if isinstance(addons_raw, list):
+                                        for a in addons_raw:
+                                            aid = a.get("service_addon_id") or a.get(
+                                                "id"
+                                            )
+                                            aname = a.get("name")
+                                            if aid is not None and aname:
+                                                addon_names_by_id[str(aid).lower()] = (
+                                                    aname
+                                                )
+                                        if addons_raw and not addon_names_by_id:
+                                            logger.warning(
+                                                "Addons list returned but no names extracted for %s; keys per item: %s",
+                                                service_catalogue_id,
+                                                [
+                                                    list(a.keys())
+                                                    for a in addons_raw[:2]
+                                                ],
+                                            )
+                                else:
+                                    logger.warning(
+                                        "Addons fetch for service_catalogue_id=%s returned status=%s",
+                                        service_catalogue_id,
+                                        addons_response.status_code,
+                                    )
                         except Exception as e:
                             logger.warning(
-                                f"Failed to fetch service catalog name for {service_catalogue_id}: {e}"
+                                "Failed to fetch service catalog / addons for %s: %s",
+                                service_catalogue_id,
+                                e,
+                                exc_info=True,
                             )
                             # Keep default service_name with UUID
 
                     service_total = service.get("total_amount")
                     if service_total is not None:
-                        # Collect addons for this service
+                        # Collect addons for this service (API returns "addons" via serialization_alias)
                         service_addons = []
-                        for addon in service.get("quotation_addons", []):
+                        addons_list = (
+                            service.get("addons")
+                            or service.get("quotation_addons")
+                            or []
+                        )
+                        for addon in addons_list:
                             addon_total = addon.get("total_amount")
                             if addon_total is not None:
+                                addon_id = addon.get("service_addon_id")
+                                addon_name = (
+                                    addon_names_by_id.get(str(addon_id).lower())
+                                    if addon_id is not None
+                                    else None
+                                ) or f"Addon {addon_id or 'N/A'}"
                                 service_addons.append(
                                     {
-                                        "name": f"Addon {addon.get('service_addon_id', 'N/A')}",
+                                        "name": addon_name,
                                         "description": f"Quantity: {addon.get('quantity', 1)}",
                                         "price": float(addon_total),
                                         "type": "addon",
@@ -274,6 +334,34 @@ class FeeDetailsService:
                                 "type": "part",
                             }
                         )
+
+                # Compute express surcharge and round-off for display (quotation amounts already include it)
+                is_express = quote_data.get("is_express") is True
+                express_surcharge_amount = None
+                round_off_amount: Optional[float] = None
+                if is_express:
+
+                    def _item_total(it: Dict) -> float:
+                        p = float(it.get("price", 0))
+                        if it.get("addons"):
+                            p += sum(float(a.get("price", 0)) for a in it["addons"])
+                        return p
+
+                    services_parts_total = sum(_item_total(it) for it in fee_items)
+                    if services_parts_total > 0:
+                        express_surcharge_amount = round(
+                            services_parts_total - (services_parts_total / 1.25), 2
+                        )
+                        if express_surcharge_amount <= 0:
+                            express_surcharge_amount = None
+                        # Round-off: raw subtotal * 1.25 rounded up to nearest 50 IQD
+                        raw_express_subtotal = services_parts_total * 1.25
+                        rounded_subtotal = _round_up_to_nearest_50(raw_express_subtotal)
+                        round_off_amount = round(
+                            rounded_subtotal - raw_express_subtotal, 2
+                        )
+                    else:
+                        round_off_amount = 0.0
 
                 # Add inspection fee if present and greater than 0
                 inspection_fee_amount = quote_data.get("inspection_fee_amount")
@@ -323,7 +411,7 @@ class FeeDetailsService:
                     else subtotal
                 )
 
-                return {
+                result = {
                     "booking_id": str(quote_data.get("booking_id")),
                     "quotation_id": str(quotation_id),
                     "price_mode": "contact_call_centre",
@@ -332,6 +420,15 @@ class FeeDetailsService:
                     "total": round(total, 2),
                     "currency": quote_data.get("currency", "IQD"),
                 }
+                if is_express:
+                    result["is_express"] = True
+                if express_surcharge_amount is not None:
+                    result["express_surcharge_amount"] = express_surcharge_amount
+                if is_express and round_off_amount is not None:
+                    result["round_off_amount"] = (
+                        round_off_amount  # 0.0 when no rounding
+                    )
+                return result
 
         except httpx.HTTPError as e:
             logger.error(f"HTTP error fetching quotation: {e}", exc_info=True)
