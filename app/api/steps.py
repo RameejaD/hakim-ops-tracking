@@ -248,6 +248,17 @@ class FeeDetailsResponse(BaseModel):
     subtotal: float = Field(..., description="Subtotal")
     total: float = Field(..., description="Total amount")
     currency: str = Field(default="IQD", description="Currency code")
+    is_express: Optional[bool] = Field(
+        None, description="True when quotation is express (25% surcharge applied)"
+    )
+    express_surcharge_amount: Optional[float] = Field(
+        None,
+        description="Express surcharge amount (25% of services+parts) when is_express",
+    )
+    round_off_amount: Optional[float] = Field(
+        None,
+        description="Round-off amount when express subtotal is rounded up to nearest 50 IQD",
+    )
 
 
 class BatchFeeDetailsRequest(BaseModel):
@@ -1441,6 +1452,9 @@ async def get_fee_details(
             subtotal=fee_details["subtotal"],
             total=fee_details["total"],
             currency=fee_details.get("currency", "IQD"),
+            is_express=fee_details.get("is_express"),
+            express_surcharge_amount=fee_details.get("express_surcharge_amount"),
+            round_off_amount=fee_details.get("round_off_amount"),
         )
 
     except ValueError as e:
@@ -1508,6 +1522,9 @@ async def get_batch_fee_details(
                     subtotal=fd["subtotal"],
                     total=fd["total"],
                     currency=fd.get("currency", "IQD"),
+                    is_express=fd.get("is_express"),
+                    express_surcharge_amount=fd.get("express_surcharge_amount"),
+                    round_off_amount=fd.get("round_off_amount"),
                 )
             )
         except (ValueError, Exception) as e:
