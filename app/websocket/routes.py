@@ -27,6 +27,8 @@ def get_user_role_from_token(token_payload: dict) -> str:
     # Priority order for role detection
     if "super_admin" in realm_roles:
         return "super_admin"
+    if "admin" in realm_roles:
+        return "admin"
     if "driver" in realm_roles:
         return "driver"
     if "technician" in realm_roles:
@@ -107,7 +109,7 @@ async def booking_websocket(
 
     # Determine rooms based on role
     initial_rooms = []
-    if user_role in ("super_admin", "service_center_admin"):
+    if user_role in ("super_admin", "admin", "service_center_admin"):
         # Admins see all booking events
         initial_rooms.append(f"booking:{booking_id}:all")
         initial_rooms.append(f"booking:{booking_id}:admin")
@@ -168,8 +170,8 @@ async def admin_dashboard_websocket(
         f"Admin WebSocket connection attempt: user_id={user_id}, role={user_role}, realm_roles={token_payload.get('realm_access', {}).get('roles', [])}"
     )
 
-    # Only admins can access dashboard
-    if user_role not in ["super_admin", "service_center_admin"]:
+    # Only admins can access dashboard (super_admin, admin, service_center_admin)
+    if user_role not in ["super_admin", "admin", "service_center_admin"]:
         logger.warning(
             f"Admin WebSocket rejected: user_role={user_role} not in allowed roles"
         )
@@ -246,6 +248,7 @@ async def driver_websocket(
         "technician",
         "tow_driver",
         "super_admin",
+        "admin",
         "service_center_admin",
     ):
         logger.warning(
