@@ -509,6 +509,74 @@ class FeeDetailsService:
                     }
                 )
 
+        # For show_price only: add inspection fee from service category (service_center / valet).
+        # contact_call_centre uses quotation and fee breakdown comes from _get_fee_details_from_quotation.
+        price_mode = (
+            (booking_data.get("price_mode") or "")
+            .strip()
+            .lower()
+            .replace(" ", "_")
+            .replace("-", "_")
+        )
+        is_show_price = price_mode in ("show_price", "showprice")
+        if is_show_price and routing_option in (
+            "service_centre",
+            "service_center",
+            "hakim_valet",
+        ):
+            service_catalog = booking_data.get("service_catalog")
+            if isinstance(service_catalog, dict):
+                category_id = service_catalog.get("category_id")
+                if not category_id and isinstance(
+                    service_catalog.get("category"), dict
+                ):
+                    category_id = service_catalog["category"].get("category_id")
+                if category_id:
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            inspection_url = f"{CUSTOMER_MANAGMENT_BASE_URL}/service-config/inspection-fees/public?category_id={category_id}"
+                            inspection_response = await client.get(
+                                inspection_url,
+                                headers={"Authorization": authorization},
+                            )
+                            if inspection_response.status_code == 200:
+                                inspection_data = inspection_response.json()
+                                fees_list = (
+                                    inspection_data
+                                    if isinstance(inspection_data, list)
+                                    else inspection_data.get("data", [])
+                                )
+                                if isinstance(fees_list, list) and len(fees_list) > 0:
+                                    first_fee = fees_list[0]
+                                    fee_amount = float(
+                                        first_fee.get("fee_amount", 0)
+                                        if isinstance(first_fee, dict)
+                                        else getattr(first_fee, "fee_amount", 0)
+                                    )
+                                    if fee_amount > 0:
+                                        fee_items.append(
+                                            {
+                                                "name": "Inspection Fee",
+                                                "description": "Fee for vehicle inspection",
+                                                "price": fee_amount,
+                                                "type": "service",
+                                                "addons": [],
+                                            }
+                                        )
+                                        logger.info(
+                                            "Added inspection fee to show_price fee breakdown",
+                                            extra={
+                                                "category_id": str(category_id),
+                                                "fee_amount": fee_amount,
+                                            },
+                                        )
+                    except Exception as e:
+                        logger.warning(
+                            "Could not fetch inspection fee for fee-details: %s",
+                            e,
+                            exc_info=False,
+                        )
+
         # If no items, create a single item with total
         if not fee_items:
             total_amount_val = booking_data.get("total_amount")
@@ -523,12 +591,14 @@ class FeeDetailsService:
                 }
             )
 
-        # Calculate subtotal
+        # Calculate subtotal (sum of all breakdown items)
         subtotal: float = sum(float(item["price"]) for item in fee_items)
 
-        # Get total - handle None values
+        # Get total from booking; ensure it is not less than subtotal when we have a breakdown
         total_amount_val = booking_data.get("total_amount")
         total = float(total_amount_val) if total_amount_val is not None else subtotal
+        if fee_items and total < subtotal:
+            total = subtotal
 
         return {
             "booking_id": str(booking_data.get("booking_id")),
