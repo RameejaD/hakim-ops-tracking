@@ -1217,6 +1217,27 @@ async def update_step(
                 metadata=metadata,
                 authorization=authorization,
             )
+
+            # When driver completes payment_collection, record COD in booking-engagement + finance (for transactions)
+            if step.step_name == "payment_collection" and authorization:
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        r = await client.post(
+                            f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}/record-cod-collected",
+                            headers={"Authorization": authorization},
+                        )
+                        if r.status_code in (200, 201):
+                            logger.info(
+                                f"Recorded COD collected for booking {booking_id}"
+                            )
+                        else:
+                            logger.warning(
+                                f"record-cod-collected returned {r.status_code} for booking {booking_id}: {r.text}"
+                            )
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to record COD collected for booking {booking_id}: {e}"
+                    )
         elif request.action == "skip":
             step = await service.skip_step(
                 booking_id=booking_id,
