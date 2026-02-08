@@ -28,6 +28,11 @@ def _round_up_to_nearest_50(amount: float) -> float:
     return math.ceil(amount / 50.0) * 50.0
 
 
+def _round_whole_iqd(amount: float) -> float:
+    """Round to whole IQD so fee-details total matches what we charge (FIB/FastPay)."""
+    return round(amount, 0)
+
+
 class FeeDetailsService:
     """Service for fetching unified fee details for bookings."""
 
@@ -160,8 +165,8 @@ class FeeDetailsService:
 
         subtotal = sum(_item_total(item) for item in allowed)
         fee_details["fee_breakdown"] = allowed
-        fee_details["subtotal"] = round(subtotal, 2)
-        fee_details["total"] = round(subtotal, 2)
+        fee_details["subtotal"] = _round_whole_iqd(subtotal)
+        fee_details["total"] = _round_whole_iqd(subtotal)
         logger.info(
             f"Booking cancelled/rejected (inspection rejected): fee-details restricted to inspection + transport only (subtotal={subtotal})"
         )
@@ -306,7 +311,7 @@ class FeeDetailsService:
                                     {
                                         "name": addon_name,
                                         "description": f"Quantity: {addon.get('quantity', 1)}",
-                                        "price": float(addon_total),
+                                        "price": _round_whole_iqd(float(addon_total)),
                                         "type": "addon",
                                     }
                                 )
@@ -314,7 +319,7 @@ class FeeDetailsService:
                         service_item = {
                             "name": service_name,
                             "description": f"Quantity: {service.get('quantity', 1)}",
-                            "price": float(service_total),
+                            "price": _round_whole_iqd(float(service_total)),
                             "type": "service",
                             "addons": service_addons
                             if service_addons
@@ -330,7 +335,7 @@ class FeeDetailsService:
                             {
                                 "name": part.get("part_description", "Part"),
                                 "description": f"Quantity: {part.get('quantity', 1)}",
-                                "price": float(part_total),
+                                "price": _round_whole_iqd(float(part_total)),
                                 "type": "part",
                             }
                         )
@@ -363,10 +368,13 @@ class FeeDetailsService:
                     else:
                         round_off_amount = 0.0
 
-                # Add inspection fee if present and greater than 0
+                # Inspection fee: read from quotation (quote_data is already unwrapped from "data")
                 inspection_fee_amount = quote_data.get("inspection_fee_amount")
+                inspection_fee_float = 0.0
                 if inspection_fee_amount is not None:
-                    inspection_fee_float = float(inspection_fee_amount)
+                    inspection_fee_float = _round_whole_iqd(
+                        float(inspection_fee_amount)
+                    )
                     if inspection_fee_float > 0:
                         fee_items.append(
                             {
@@ -378,10 +386,13 @@ class FeeDetailsService:
                             }
                         )
 
-                # Add transportation fee if present and greater than 0
+                # Transportation fee
                 transportation_fee_amount = quote_data.get("transportation_fee_amount")
+                transportation_fee_float = 0.0
                 if transportation_fee_amount is not None:
-                    transportation_fee_float = float(transportation_fee_amount)
+                    transportation_fee_float = _round_whole_iqd(
+                        float(transportation_fee_amount)
+                    )
                     if transportation_fee_float > 0:
                         fee_items.append(
                             {
@@ -403,30 +414,62 @@ class FeeDetailsService:
 
                 subtotal: float = sum(calculate_item_total(item) for item in fee_items)
 
-                # Get total from quotation - handle None
+                # Get total from quotation - handle None; round to whole IQD (matches charge)
                 total_amount_val = quote_data.get("total_amount")
                 total = (
                     float(total_amount_val)
                     if total_amount_val is not None
                     else subtotal
                 )
+                subtotal = _round_whole_iqd(subtotal)
+                total = _round_whole_iqd(total)
 
                 result = {
                     "booking_id": str(quote_data.get("booking_id")),
                     "quotation_id": str(quotation_id),
                     "price_mode": "contact_call_centre",
                     "fee_breakdown": fee_items,
-                    "subtotal": round(subtotal, 2),
-                    "total": round(total, 2),
+                    "subtotal": subtotal,
+                    "total": total,
                     "currency": quote_data.get("currency", "IQD"),
                 }
                 if is_express:
                     result["is_express"] = True
                 if express_surcharge_amount is not None:
-                    result["express_surcharge_amount"] = express_surcharge_amount
-                if is_express and round_off_amount is not None:
-                    result["round_off_amount"] = (
-                        round_off_amount  # 0.0 when no rounding
+                    result["express_surcharge_amount"] = _round_whole_iqd(
+                        express_surcharge_amount
+                    )
+                # Use quotation's round_off_amount when available (matches quotation API)
+                quote_round_off = quote_data.get("round_off_amount")
+                if quote_round_off is not None:
+                    result["round_off_amount"] = _round_whole_iqd(
+                        float(quote_round_off)
+                    )
+                elif is_express and round_off_amount is not None:
+                    result["round_off_amount"] = _round_whole_iqd(round_off_amount)
+
+                # One short line for express: use round_off_amount + amount before round so user understands total
+                if is_express and services_parts_total > 0:
+                    rounded_to_50_from_total = (
+                        total - inspection_fee_float - transportation_fee_float
+                    )
+                    if quote_round_off is not None:
+                        quote_round_off_float = float(quote_round_off)
+                        after_express_before_round = round(
+                            rounded_to_50_from_total - quote_round_off_float, 2
+                        )
+                        round_off_display = round(quote_round_off_float, 2)
+                    else:
+                        after_express_before_round = round(
+                            float(services_parts_total) * 1.25, 2
+                        )
+                        round_off_display = round(
+                            rounded_to_50_from_total - after_express_before_round, 2
+                        )
+                    result["total_explanation"] = (
+                        f"Amount before rounding: {after_express_before_round}. "
+                        f"Rounded up to next 50 IQD = {_round_whole_iqd(rounded_to_50_from_total)}. "
+                        f"Round-off: {round_off_display}."
                     )
                 return result
 
@@ -450,10 +493,10 @@ class FeeDetailsService:
         # Build fee breakdown from booking fields
         fee_items = []
 
-        # Add service price if available
+        # Add service price if available (whole IQD for display/charge consistency)
         service_price = booking_data.get("service_price")
         if service_price is not None:
-            service_price_float = float(service_price)
+            service_price_float = _round_whole_iqd(float(service_price))
             if service_price_float > 0:
                 # Get service name from service_catalog nested object
                 service_name = "Service"  # Default
@@ -497,7 +540,7 @@ class FeeDetailsService:
             "towing",
             "tow_partner",
         ]:
-            transportation_cost_float = float(transportation_cost)
+            transportation_cost_float = _round_whole_iqd(float(transportation_cost))
             if transportation_cost_float > 0:
                 fee_items.append(
                     {
@@ -548,10 +591,12 @@ class FeeDetailsService:
                                 )
                                 if isinstance(fees_list, list) and len(fees_list) > 0:
                                     first_fee = fees_list[0]
-                                    fee_amount = float(
-                                        first_fee.get("fee_amount", 0)
-                                        if isinstance(first_fee, dict)
-                                        else getattr(first_fee, "fee_amount", 0)
+                                    fee_amount = _round_whole_iqd(
+                                        float(
+                                            first_fee.get("fee_amount", 0)
+                                            if isinstance(first_fee, dict)
+                                            else getattr(first_fee, "fee_amount", 0)
+                                        )
                                     )
                                     if fee_amount > 0:
                                         fee_items.append(
@@ -577,10 +622,12 @@ class FeeDetailsService:
                             exc_info=False,
                         )
 
-        # If no items, create a single item with total
+        # If no items, create a single item with total (whole IQD)
         if not fee_items:
             total_amount_val = booking_data.get("total_amount")
-            total = float(total_amount_val) if total_amount_val is not None else 0.0
+            total = _round_whole_iqd(
+                float(total_amount_val) if total_amount_val is not None else 0.0
+            )
             fee_items.append(
                 {
                     "name": "Final Cost",
@@ -591,22 +638,24 @@ class FeeDetailsService:
                 }
             )
 
-        # Calculate subtotal (sum of all breakdown items)
+        # Calculate subtotal (sum of all breakdown items); round to whole IQD
         subtotal: float = sum(float(item["price"]) for item in fee_items)
+        subtotal = _round_whole_iqd(subtotal)
 
         # Get total from booking; ensure it is not less than subtotal when we have a breakdown
         total_amount_val = booking_data.get("total_amount")
         total = float(total_amount_val) if total_amount_val is not None else subtotal
         if fee_items and total < subtotal:
             total = subtotal
+        total = _round_whole_iqd(total)
 
         return {
             "booking_id": str(booking_data.get("booking_id")),
             "quotation_id": None,
             "price_mode": "show_price",
             "fee_breakdown": fee_items,
-            "subtotal": round(subtotal, 2),
-            "total": round(total, 2),
+            "subtotal": subtotal,
+            "total": total,
             "currency": "IQD",  # Default currency
         }
 
