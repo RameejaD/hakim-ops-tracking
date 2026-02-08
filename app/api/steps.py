@@ -1430,72 +1430,6 @@ async def update_step_metadata(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
-@router.get(
-    "/bookings/{booking_id}/fee-details",
-    response_model=FeeDetailsResponse,
-    summary="Get fee details for payment collection",
-    description="Get unified fee details for driver payment collection. Handles both show_price (fixed) and contact_call_centre (quote-based) scenarios. Only works for cash/COD payments.",
-)
-async def get_fee_details(
-    booking_id: UUID,
-    db: AsyncSession = Depends(get_db),
-    user_auth: tuple = Depends(get_current_user_with_auth),
-    user_lang: str = Depends(get_user_language),
-):
-    """
-    Get fee details for a booking.
-
-    This endpoint provides a unified fee breakdown for driver payment collection.
-    It handles two scenarios:
-    1. show_price: Returns fixed price breakdown from booking
-    2. contact_call_centre: Returns quote details from quotation
-
-    The endpoint:
-    - Fetches booking details
-    - Checks if quotation_id exists
-    - If yes, fetches quotation details and builds breakdown
-    - If no, uses booking's fixed price fields
-    - Returns unified format with fee breakdown, subtotal, and total
-
-    Only works for cash/COD payment methods.
-    """
-    current_user, authorization = user_auth
-    fee_service = get_fee_service(db=db)
-
-    try:
-        fee_details = await fee_service.get_fee_details(
-            booking_id=booking_id, authorization=authorization
-        )
-
-        return FeeDetailsResponse(
-            booking_id=fee_details["booking_id"],
-            quotation_id=fee_details.get("quotation_id"),
-            price_mode=fee_details["price_mode"],
-            fee_breakdown=[
-                _convert_fee_item(item) for item in fee_details["fee_breakdown"]
-            ],
-            subtotal=fee_details["subtotal"],
-            total=fee_details["total"],
-            currency=fee_details.get("currency", "IQD"),
-            is_express=fee_details.get("is_express"),
-            express_surcharge_amount=fee_details.get("express_surcharge_amount"),
-            round_off_amount=fee_details.get("round_off_amount"),
-            total_explanation=fee_details.get("total_explanation"),
-        )
-
-    except ValueError as e:
-        logger.error(f"Error fetching fee details for booking {booking_id}: {e}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-    except Exception as e:
-        logger.error(
-            f"Unexpected error fetching fee details for booking {booking_id}: {e}",
-            exc_info=True,
-        )
-        await raise_translated_error(
-            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
-
-
 def _convert_fee_item(item: dict):
     """Convert item dict to FeeBreakdownItem (service or part)."""
     item_type = item.get("type", "service")
@@ -1568,6 +1502,72 @@ async def get_batch_fee_details(
         fee_details=fee_details_list,
         failed=failed_list,
     )
+
+
+@router.get(
+    "/bookings/{booking_id}/fee-details",
+    response_model=FeeDetailsResponse,
+    summary="Get fee details for payment collection",
+    description="Get unified fee details for driver payment collection. Handles both show_price (fixed) and contact_call_centre (quote-based) scenarios. Only works for cash/COD payments.",
+)
+async def get_fee_details(
+    booking_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
+):
+    """
+    Get fee details for a booking.
+
+    This endpoint provides a unified fee breakdown for driver payment collection.
+    It handles two scenarios:
+    1. show_price: Returns fixed price breakdown from booking
+    2. contact_call_centre: Returns quote details from quotation
+
+    The endpoint:
+    - Fetches booking details
+    - Checks if quotation_id exists
+    - If yes, fetches quotation details and builds breakdown
+    - If no, uses booking's fixed price fields
+    - Returns unified format with fee breakdown, subtotal, and total
+
+    Only works for cash/COD payment methods.
+    """
+    current_user, authorization = user_auth
+    fee_service = get_fee_service(db=db)
+
+    try:
+        fee_details = await fee_service.get_fee_details(
+            booking_id=booking_id, authorization=authorization
+        )
+
+        return FeeDetailsResponse(
+            booking_id=fee_details["booking_id"],
+            quotation_id=fee_details.get("quotation_id"),
+            price_mode=fee_details["price_mode"],
+            fee_breakdown=[
+                _convert_fee_item(item) for item in fee_details["fee_breakdown"]
+            ],
+            subtotal=fee_details["subtotal"],
+            total=fee_details["total"],
+            currency=fee_details.get("currency", "IQD"),
+            is_express=fee_details.get("is_express"),
+            express_surcharge_amount=fee_details.get("express_surcharge_amount"),
+            round_off_amount=fee_details.get("round_off_amount"),
+            total_explanation=fee_details.get("total_explanation"),
+        )
+
+    except ValueError as e:
+        logger.error(f"Error fetching fee details for booking {booking_id}: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.error(
+            f"Unexpected error fetching fee details for booking {booking_id}: {e}",
+            exc_info=True,
+        )
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
 
 
 @router.post(
