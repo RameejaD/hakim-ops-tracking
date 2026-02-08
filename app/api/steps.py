@@ -259,6 +259,10 @@ class FeeDetailsResponse(BaseModel):
         None,
         description="Round-off amount when express subtotal is rounded up to nearest 50 IQD",
     )
+    total_explanation: Optional[str] = Field(
+        None,
+        description="One-line explanation for total when express (amount before round, rounded value, round-off)",
+    )
 
 
 class BatchFeeDetailsRequest(BaseModel):
@@ -1476,6 +1480,7 @@ async def get_fee_details(
             is_express=fee_details.get("is_express"),
             express_surcharge_amount=fee_details.get("express_surcharge_amount"),
             round_off_amount=fee_details.get("round_off_amount"),
+            total_explanation=fee_details.get("total_explanation"),
         )
 
     except ValueError as e:
@@ -1546,6 +1551,7 @@ async def get_batch_fee_details(
                     is_express=fd.get("is_express"),
                     express_surcharge_amount=fd.get("express_surcharge_amount"),
                     round_off_amount=fd.get("round_off_amount"),
+                    total_explanation=fd.get("total_explanation"),
                 )
             )
         except (ValueError, Exception) as e:
