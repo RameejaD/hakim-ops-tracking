@@ -2,7 +2,7 @@
 Driver step tracking model for service workflow management.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, Index, Integer, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -137,35 +137,46 @@ SERVICE_TYPE_STEPS = {
     ],
     ServiceType.HAKIM_VALET: [
         # Quotation steps inserted here if price_mode = "contact_call_centre"
-        {"order": 1, "name": "drive_to_location", "display_name": "Drive to Location"},
+        # Driver Phase 1: Pickup & Deliver to SC
+        {
+            "order": 1,
+            "name": "drive_to_location",
+            "display_name": "Drive to Location",
+            "actor": "driver",
+        },
         {
             "order": 2,
             "name": "check_car",
             "display_name": "Check Car",
             "requires_approval": True,
+            "actor": "driver",
         },
         {
             "order": 3,
             "name": "deliver_to_service_center",
             "display_name": "Deliver to Service Center",
+            "actor": "driver",
         },
-        {"order": 4, "name": "inspect_car", "display_name": "Inspect Car"},
-        # Additional quotation step may be inserted here for additional work
-        {"order": 5, "name": "fix_car", "display_name": "Fix Car"},
+        # NOTE: inspect_car and fix_car are NOT driver steps
+        # They are handled by service center via sc_workflow_state (not in driver_steps table)
+        # Driver Phase 2: Return to Customer (after SC completes service)
         {
-            "order": 6,
+            "order": 4,
             "name": "return_vehicle",
             "display_name": "Return Vehicle",
+            "actor": "driver",
         },
         {
-            "order": 7,
+            "order": 5,
             "name": "payment_collection",
             "display_name": "Payment Collection",
+            "actor": "driver",
         },
         {
-            "order": 8,
+            "order": 6,
             "name": "car_delivered_confirmation",
             "display_name": "Car Delivery",
+            "actor": "driver",
         },
     ],
     ServiceType.TOWING: [
@@ -342,17 +353,22 @@ class DriverStep(Base):
         nullable=True,
         comment="Step-specific data: images, prices, notes, location",
     )
+    actor: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
+        comment="Who performs this step: driver, service_center, customer, etc.",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=datetime.utcnow,
+        default=lambda: datetime.now(timezone.utc),
         comment="Record creation timestamp",
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
         comment="Last update timestamp",
     )
 

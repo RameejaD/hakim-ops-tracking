@@ -5,7 +5,7 @@ REST API endpoints for driver step management.
 import logging
 from typing import Optional, List
 from uuid import UUID
-from datetime import datetime
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -15,10 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.auth import get_current_user, get_current_user_with_auth
 from app.core.config import BOOKING_ENGAGEMENT_BASE_URL
+from app.core.dependencies import get_user_language
+from app.core.translation_utils import raise_translated_error
 from app.services.step_service import get_step_service
 from app.services.fee_service import get_fee_service
 from app.models.driver_steps import ServiceType
 from app.events import ActorRole
+from app.events.publisher import publish_event
+from app.events.schemas import EventType, LocationCoordinates
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +80,52 @@ class UpdateStepRequest(BaseModel):
     reason: Optional[str] = Field(None, description="Reason (required for skip)")
 
 
+class ReportCustomerAvailabilityRequest(BaseModel):
+    """Request to report customer availability status."""
+
+    is_available: bool = Field(
+        ..., description="Whether customer is available at location"
+    )
+    note: Optional[str] = Field(
+        None, description="Driver notes about customer availability"
+    )
+    wait_time_minutes: Optional[int] = Field(
+        None, ge=0, description="How long driver waited (in minutes)"
+    )
+    contact_attempts: int = Field(
+        default=0, ge=0, description="Number of contact attempts made"
+    )
+    next_action: Optional[str] = Field(
+        None, description="Recommended next action: reschedule, cancel, wait"
+    )
+
+
+class ReportCustomerAvailabilityResponse(BaseModel):
+    """Response for customer availability report."""
+
+    success: bool = Field(..., description="Whether the report was successful")
+    message: str = Field(..., description="Response message")
+    event_emitted: bool = Field(
+        ..., description="Whether an event was emitted (only for not available)"
+    )
+
+
+class InternalCompleteStepRequest(BaseModel):
+    """Internal request to complete a step using driver's personnel_id."""
+
+    driver_personnel_id: UUID = Field(
+        ..., description="Driver's personnel ID to use as actor_id"
+    )
+    customer_received_at: Optional[str] = Field(
+        None,
+        description="ISO timestamp when customer confirmed receipt (bypasses HTTP check)",
+    )
+    dispatch_id: Optional[UUID] = Field(
+        None,
+        description="Dispatch ID to use for auto-completing dispatch (avoids authorization issues)",
+    )
+
+
 class StepResponse(BaseModel):
     """Response schema for a single step."""
 
@@ -90,12 +140,48 @@ class StepResponse(BaseModel):
     completed_at: Optional[datetime]
     driver_id: UUID
     metadata: Optional[dict]
+    actor: str = Field(
+        ...,
+        description="Who performs this step: driver, service_center, customer, admin, etc.",
+    )
     requires_approval: bool = False
     created_at: datetime
     updated_at: datetime
 
     class Config:
         from_attributes = True
+
+
+class VehicleDetails(BaseModel):
+    """Vehicle details for a booking including VIN verification status."""
+
+    vehicle_id: Optional[str] = Field(None, description="Vehicle ID")
+    make: Optional[str] = Field(None, description="Vehicle make/brand")
+    model: Optional[str] = Field(None, description="Vehicle model")
+    year: Optional[int] = Field(None, description="Vehicle year")
+    color: Optional[str] = Field(None, description="Vehicle color")
+    license_plate: Optional[str] = Field(None, description="Vehicle license plate")
+    vin_s3_url: Optional[str] = Field(None, description="VIN image S3 URL")
+    vin_signed_url: Optional[str] = Field(None, description="VIN image signed URL")
+    # VIN verification status (permanent, per-vehicle)
+    vin_verified: bool = Field(
+        False,
+        description="Whether VIN has been verified by a driver. Once verified, stays verified for all future bookings.",
+    )
+    vin_verified_at: Optional[datetime] = Field(
+        None, description="Timestamp when VIN was verified"
+    )
+
+
+class BookingStepsResponse(BaseModel):
+    """Response schema for booking steps with vehicle details and VIN verification status."""
+
+    booking_id: UUID = Field(..., description="Booking ID")
+    vehicle_details: Optional[VehicleDetails] = Field(
+        None,
+        description="Vehicle details including VIN verification status. vin_verified=true means driver doesn't need to verify VIN.",
+    )
+    steps: List[StepResponse] = Field(..., description="List of workflow steps")
 
 
 class StepSummaryResponse(BaseModel):
@@ -162,6 +248,47 @@ class FeeDetailsResponse(BaseModel):
     subtotal: float = Field(..., description="Subtotal")
     total: float = Field(..., description="Total amount")
     currency: str = Field(default="IQD", description="Currency code")
+    is_express: Optional[bool] = Field(
+        None, description="True when quotation is express (25% surcharge applied)"
+    )
+    express_surcharge_amount: Optional[float] = Field(
+        None,
+        description="Express surcharge amount (25% of services+parts) when is_express",
+    )
+    round_off_amount: Optional[float] = Field(
+        None,
+        description="Round-off amount when express subtotal is rounded up to nearest 50 IQD",
+    )
+    total_explanation: Optional[str] = Field(
+        None,
+        description="One-line explanation for total when express (amount before round, rounded value, round-off)",
+    )
+
+
+class BatchFeeDetailsRequest(BaseModel):
+    """Request for batch fee details (multiple bookings)."""
+
+    booking_ids: List[UUID] = Field(
+        ..., min_length=1, description="List of booking IDs (min 1)"
+    )
+
+
+class BatchFeeDetailsFailedItem(BaseModel):
+    """One failed booking in batch fee details."""
+
+    booking_id: UUID = Field(..., description="Booking ID that failed")
+    error: str = Field(..., description="Error message")
+
+
+class BatchFeeDetailsResponse(BaseModel):
+    """Response for batch fee details."""
+
+    fee_details: List[FeeDetailsResponse] = Field(
+        default_factory=list, description="Fee details per booking"
+    )
+    failed: List[BatchFeeDetailsFailedItem] = Field(
+        default_factory=list, description="Bookings that failed to fetch"
+    )
 
 
 # =============================================================================
@@ -195,6 +322,7 @@ async def handle_first_step_start(
     step,
     authorization: str,
     db: AsyncSession,
+    user_lang: str = "en",
 ) -> None:
     """
     Handle starting the first step (drive_to_location) for scheduled bookings.
@@ -252,9 +380,34 @@ async def handle_first_step_start(
                     f"Failed to start dispatch for booking {booking_id}: "
                     f"{response.status_code} - {response.text}"
                 )
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"Failed to start dispatch: {response.text}",
+                # If booking-engagement rejects the start (e.g., too early for scheduled,
+                # wrong dispatch status, not assigned, etc.), return that as a client error
+                # instead of masking it as OPS_E003 (500).
+                if 400 <= response.status_code < 500:
+                    message = None
+                    try:
+                        data = response.json()
+                        if isinstance(data, dict):
+                            if isinstance(data.get("detail"), str):
+                                message = data["detail"]
+                            elif isinstance(data.get("message"), str):
+                                message = data["message"]
+                            elif isinstance(data.get("error"), dict):
+                                err = data["error"]
+                                if isinstance(err.get("message"), str):
+                                    message = err["message"]
+                                elif err.get("details") is not None:
+                                    message = str(err.get("details"))
+                    except Exception:
+                        message = None
+
+                    raise HTTPException(
+                        status_code=response.status_code,
+                        detail=message or "Cannot start service at this time.",
+                    )
+
+                await raise_translated_error(
+                    "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
                 )
 
             logger.info(
@@ -267,9 +420,8 @@ async def handle_first_step_start(
             f"HTTP error calling booking-engagement to start dispatch "
             f"for booking {booking_id}: {e}"
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to communicate with booking service to start dispatch",
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )
 
 
@@ -289,6 +441,7 @@ async def initialize_steps(
     request: InitializeStepsRequest,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
+    user_lang: str = Depends(get_user_language),
 ):
     """
     Initialize all workflow steps for a booking.
@@ -320,18 +473,12 @@ async def initialize_steps(
     service_type_key = request.routing_option or request.service_type
 
     if not service_type_key:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Either routing_option or service_type must be provided",
-        )
+        await raise_translated_error("OPS_E001", user_lang, status.HTTP_400_BAD_REQUEST)
 
     service_type = service_type_mapping.get(service_type_key)
 
     if not service_type:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid routing_option/service_type: {service_type_key}. Must be one of: {list(service_type_mapping.keys())}",
-        )
+        await raise_translated_error("OPS_E001", user_lang, status.HTTP_400_BAD_REQUEST)
 
     # For service_centre, driver_id is optional
     if service_type == ServiceType.SERVICE_CENTER and not request.driver_id:
@@ -340,9 +487,8 @@ async def initialize_steps(
     else:
         driver_id = request.driver_id
         if not driver_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="driver_id is required for this service type",
+            await raise_translated_error(
+                "OPS_E002", user_lang, status.HTTP_400_BAD_REQUEST
             )
 
     service = get_step_service(db)
@@ -386,15 +532,15 @@ async def initialize_steps(
                 else False,
                 created_at=s.created_at,
                 updated_at=s.updated_at,
+                actor=s.actor or "driver",  # Default to "driver" if not set
             )
             for s in steps
         ]
 
     except Exception as e:
         logger.error(f"Error initializing steps: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to initialize steps: {str(e)}",
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
         )
 
 
@@ -510,39 +656,141 @@ def get_dynamic_display_name(
 
 @router.get(
     "/bookings/{booking_id}/steps",
-    response_model=List[StepResponse],
+    response_model=BookingStepsResponse,
     summary="Get all steps for a booking",
-    description="Retrieve all workflow steps for a booking in order.",
+    description="Retrieve all workflow steps for a booking in order, including vehicle details and VIN verification status.",
 )
 async def get_booking_steps(
     booking_id: UUID,
     db: AsyncSession = Depends(get_db),
     user_auth: tuple = Depends(get_current_user_with_auth),
 ):
-    """Get all steps for a booking with dynamic display names."""
+    """Get all steps for a booking with dynamic display names, vehicle details, and VIN verification status."""
     current_user, authorization = user_auth
     service = get_step_service(db)
     steps = await service.get_steps(booking_id)
 
-    # Fetch body check approval status from booking-engagement
+    # Initialize response data
     body_check_approval_status = None
+    vehicle_details = None
+    payment_method = (
+        None  # From booking; used to skip payment_collection when paid online
+    )
+
     try:
-        async with httpx.AsyncClient() as client:
-            # Call booking-engagement to get body check approval status
-            url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
-            logger.info(f"Fetching body check status from: {url}")
+        import asyncio
+
+        from app.core.config import CUSTOMER_MANAGMENT_BASE_URL
+
+        # Use shorter timeout to avoid holding DB connection too long
+        # These are supplementary calls - steps will still return if these fail
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            # Step 1: Fetch dispatch data (includes booking with vehicle_id) and body check status in parallel
+            # This is much faster than calling the full /bookings/{id} endpoint
+            dispatch_url = (
+                f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/booking/{booking_id}"
+            )
+            body_check_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+
             logger.info(
-                f"Authorization header present: {bool(authorization)}, header length: {len(authorization) if authorization else 0}"
+                f"Fetching dispatch and body check data in parallel for {booking_id}"
             )
-            response = await client.get(
-                url, headers={"Authorization": authorization}, timeout=5.0
+
+            dispatch_task = client.get(
+                dispatch_url, headers={"Authorization": authorization}
             )
-            logger.info(
-                f"Body check status response: status={response.status_code}, body={response.text[:200]}"
+            body_check_task = client.get(
+                body_check_url, headers={"Authorization": authorization}
             )
-            if response.status_code == 200:
-                data = response.json()
-                # Handle both wrapped and direct response formats
+
+            dispatch_response, body_check_response = await asyncio.gather(
+                dispatch_task, body_check_task, return_exceptions=True
+            )
+
+            # Extract vehicle_id from dispatch's embedded booking
+            vehicle_id = None
+            if (
+                not isinstance(dispatch_response, Exception)
+                and dispatch_response.status_code == 200
+            ):
+                dispatch_data = dispatch_response.json()
+                if "data" in dispatch_data:
+                    dispatch_data = dispatch_data["data"]
+
+                dispatches = dispatch_data.get("dispatches", [])
+                if dispatches:
+                    latest_dispatch = dispatches[0]
+                    booking_data = latest_dispatch.get("booking", {})
+                    vehicle_id = booking_data.get("vehicle_id")
+                    payment_method = booking_data.get("payment_method")
+                    logger.info(
+                        f"Got vehicle_id from dispatch: {vehicle_id}, payment_method: {payment_method}"
+                    )
+
+            # Step 2: If we have vehicle_id, fetch vehicle details from customers-partners (fast endpoint)
+            if vehicle_id and CUSTOMER_MANAGMENT_BASE_URL:
+                try:
+                    vehicle_url = f"{CUSTOMER_MANAGMENT_BASE_URL}/vehicles/{vehicle_id}"
+                    logger.info(f"Fetching vehicle details from: {vehicle_url}")
+                    vehicle_response = await client.get(
+                        vehicle_url, headers={"Authorization": authorization}
+                    )
+
+                    if vehicle_response.status_code == 200:
+                        vehicle_resp = vehicle_response.json()
+                        vehicle_data = (
+                            vehicle_resp.get("data")
+                            if "data" in vehicle_resp
+                            else vehicle_resp
+                        )
+
+                        if vehicle_data:
+                            # Parse vin_verified_at if present
+                            vin_verified_at_parsed = None
+                            vin_verified_at_str = vehicle_data.get("vin_verified_at")
+                            if vin_verified_at_str:
+                                try:
+                                    if isinstance(vin_verified_at_str, str):
+                                        vin_verified_at_str = (
+                                            vin_verified_at_str.replace("Z", "+00:00")
+                                        )
+                                        vin_verified_at_parsed = datetime.fromisoformat(
+                                            vin_verified_at_str
+                                        )
+                                except (ValueError, TypeError) as e:
+                                    logger.debug(
+                                        f"Failed to parse vin_verified_at: {vin_verified_at_str}, error: {e}"
+                                    )
+
+                            vehicle_details = VehicleDetails(
+                                vehicle_id=str(vehicle_id),
+                                make=vehicle_data.get("make"),
+                                model=vehicle_data.get("model"),
+                                year=vehicle_data.get("year"),
+                                color=vehicle_data.get("color"),
+                                license_plate=vehicle_data.get("license_plate"),
+                                vin_s3_url=vehicle_data.get("vin_s3_url"),
+                                vin_signed_url=vehicle_data.get("vin_signed_url"),
+                                vin_verified=vehicle_data.get("vin_verified", False),
+                                vin_verified_at=vin_verified_at_parsed,
+                            )
+
+                            logger.info(
+                                f"Got vehicle details for booking {booking_id}, vin_verified={vehicle_details.vin_verified}"
+                            )
+                    else:
+                        logger.warning(
+                            f"Failed to fetch vehicle data: {vehicle_response.status_code}"
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to fetch vehicle details: {e}")
+
+            # Process body check response
+            if (
+                not isinstance(body_check_response, Exception)
+                and body_check_response.status_code == 200
+            ):
+                data = body_check_response.json()
                 if "data" in data:
                     body_check_approval_status = data["data"].get(
                         "body_check_approval_status"
@@ -552,13 +800,20 @@ async def get_booking_steps(
                 logger.info(
                     f"Extracted body_check_approval_status: {body_check_approval_status}"
                 )
-    except Exception as e:
-        logger.warning(
-            f"Failed to fetch body check approval status for booking {booking_id}: {e}"
-        )
-        # Continue without approval status
 
-    return [
+    except Exception as e:
+        logger.warning(f"Failed to fetch additional data for booking {booking_id}: {e}")
+        # Continue with whatever data we have
+
+    # Skip payment_collection step when payment is not COD (e.g. customer paid online after inspection)
+    if payment_method and str(payment_method).lower() != "cod":
+        steps = [s for s in steps if s.step_name != "payment_collection"]
+        logger.info(
+            f"Skipping payment_collection step for booking {booking_id} (payment_method={payment_method})"
+        )
+
+    # Build steps list
+    steps_list = [
         StepResponse(
             step_id=s.step_id,
             booking_id=s.booking_id,
@@ -582,9 +837,16 @@ async def get_booking_steps(
             else False,
             created_at=s.created_at,
             updated_at=s.updated_at,
+            actor=s.actor or "driver",  # Default to "driver" if not set
         )
         for s in steps
     ]
+
+    return BookingStepsResponse(
+        booking_id=booking_id,
+        vehicle_details=vehicle_details,
+        steps=steps_list,
+    )
 
 
 @router.get(
@@ -678,7 +940,106 @@ async def get_current_step(
         else False,
         created_at=step.created_at,
         updated_at=step.updated_at,
+        actor=step.actor or "driver",  # Default to "driver" if not set
     )
+
+
+@router.post(
+    "/bookings/{booking_id}/steps/{step_id}/internal/complete",
+    response_model=StepResponse,
+    summary="Internal endpoint to complete car_delivered_confirmation step",
+    description="Internal endpoint called by booking-engagement to auto-complete car_delivered_confirmation step after customer confirms receipt. Uses driver's personnel_id as actor.",
+    tags=["Driver Steps"],
+)
+async def internal_complete_step(
+    booking_id: UUID,
+    step_id: UUID,
+    request: InternalCompleteStepRequest,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+):
+    """
+    Internal endpoint to complete car_delivered_confirmation step.
+    Called by booking-engagement after customer confirms car receipt.
+    Uses driver's personnel_id as actor_id to complete the step.
+    """
+    current_user, authorization = user_auth
+    service = get_step_service(db)
+
+    logger.info(
+        f"[INTERNAL_COMPLETE_STEP] Received request to complete step "
+        f"booking_id={booking_id}, step_id={step_id}, "
+        f"driver_personnel_id={request.driver_personnel_id}, "
+        f"user_id={current_user.get('sub') if current_user else None}"
+    )
+
+    # Use driver's personnel_id as actor_id
+    actor_id = request.driver_personnel_id
+    actor_role = ActorRole.DRIVER
+
+    try:
+        # Parse customer_received_at if provided
+        customer_received_at_dt = None
+        if request.customer_received_at:
+            customer_received_at_dt = datetime.fromisoformat(
+                request.customer_received_at.replace("Z", "+00:00")
+            )
+
+        # Complete the step - this will verify customer_received_at is set
+        step = await service.complete_step(
+            booking_id=booking_id,
+            step_id=step_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            metadata=None,
+            authorization=authorization,
+            customer_received_at=customer_received_at_dt,
+            dispatch_id=request.dispatch_id,
+        )
+
+        logger.info(
+            f"Internal completion of car_delivered_confirmation step successful "
+            f"booking_id={booking_id}, step_id={step_id}, driver_personnel_id={actor_id}"
+        )
+
+        return StepResponse(
+            step_id=step.step_id,
+            booking_id=step.booking_id,
+            service_type=step.service_type,
+            step_name=step.step_name,
+            step_display_name=step.step_display_name,
+            step_order=step.step_order,
+            status=step.status,
+            started_at=step.started_at,
+            completed_at=step.completed_at,
+            driver_id=step.driver_id,
+            metadata=step.step_data,
+            actor=actor_role.value,
+            requires_approval=step.step_data.get("requires_approval", False)
+            if step.step_data
+            else False,
+            created_at=step.created_at,
+            updated_at=step.updated_at,
+        )
+    except ValueError as e:
+        logger.error(
+            f"Validation error completing step: {e} "
+            f"booking_id={booking_id}, step_id={step_id}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except Exception as e:
+        logger.error(
+            f"Error completing step internally: {e} "
+            f"booking_id={booking_id}, step_id={step_id}",
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to complete step: {str(e)}",
+        )
 
 
 @router.patch(
@@ -693,6 +1054,7 @@ async def update_step(
     request: UpdateStepRequest,
     db: AsyncSession = Depends(get_db),
     user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
 ):
     """
     Update step status (start/complete/skip).
@@ -722,6 +1084,66 @@ async def update_step(
             step_to_check = await service._get_step(booking_id, step_id)
             is_first_step = step_to_check.step_order == 1
 
+            # If driver is starting fix_car or towing, warn/block if body check photos are not yet approved
+            if step_to_check.step_name in ("fix_car", "towing"):
+                try:
+                    async with httpx.AsyncClient() as client:
+                        url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+                        logger.info(
+                            f"[update_step] Validating body check approval before starting {step_to_check.step_name}, url={url}"
+                        )
+                        resp = await client.get(
+                            url,
+                            headers={"Authorization": authorization}
+                            if authorization
+                            else {},
+                            timeout=5.0,
+                        )
+                        logger.info(
+                            f"[update_step] Body check status for {step_to_check.step_name}: status={resp.status_code}, body={resp.text[:200]}"
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            if "data" in data:
+                                body_status = data["data"].get(
+                                    "body_check_approval_status"
+                                )
+                            else:
+                                body_status = data.get("body_check_approval_status")
+
+                            if body_status != "approved":
+                                # Photos are either not submitted, still submitted (pending), or rejected.
+                                # Return a 400 so driver app can show a warning toast.
+                                # We do this BEFORE starting the step so no state is changed.
+                                step_display_name = (
+                                    "Fix Car"
+                                    if step_to_check.step_name == "fix_car"
+                                    else "Towing"
+                                )
+                                detail = (
+                                    f"Cannot start {step_display_name}: body check photos are not yet approved by the customer. "
+                                    "Please wait for the customer to approve the body check before proceeding."
+                                )
+                                raise HTTPException(
+                                    status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=detail,
+                                )
+                        else:
+                            # If we cannot verify, just log and continue (fail-open)
+                            logger.warning(
+                                f"[update_step] Failed to validate body check status before {step_to_check.step_name} "
+                                f"for booking {booking_id}: HTTP {resp.status_code}"
+                            )
+                except HTTPException:
+                    # Re-raise HTTPException so FastAPI returns it to the client
+                    raise
+                except Exception as e:
+                    # Network or parsing error – log and continue without blocking
+                    logger.warning(
+                        f"[update_step] Error checking body check approval before {step_to_check.step_name} for booking {booking_id}: {e}",
+                        exc_info=True,
+                    )
+
             step = await service.start_step(
                 booking_id=booking_id,
                 step_id=step_id,
@@ -740,9 +1162,57 @@ async def update_step(
                     step=step,
                     authorization=authorization,
                     db=db,
+                    user_lang=user_lang,
                 )
 
         elif request.action == "complete":
+            # Valet: deliver_to_service_center must not complete until body check is approved
+            step_to_complete = await service._get_step(booking_id, step_id)
+            if step_to_complete.step_name == "deliver_to_service_center":
+                try:
+                    async with httpx.AsyncClient() as client:
+                        url = f"{BOOKING_ENGAGEMENT_BASE_URL}/dispatches/bookings/{booking_id}/body-check-status"
+                        resp = await client.get(
+                            url,
+                            headers={"Authorization": authorization}
+                            if authorization
+                            else {},
+                            timeout=5.0,
+                        )
+                        if resp.status_code != 200:
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    "Cannot verify body check status. "
+                                    "Please ensure the customer has approved the body check before completing delivery."
+                                ),
+                            )
+                        data = resp.json()
+                        body_status = data.get("data", {}).get(
+                            "body_check_approval_status"
+                        ) or data.get("body_check_approval_status")
+                        if body_status != "approved":
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    "Cannot complete Deliver to Service Center: "
+                                    "body check must be approved by the customer first."
+                                ),
+                            )
+                except HTTPException:
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        f"[update_step] Error checking body check before completing deliver_to_service_center for {booking_id}: {e}"
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "Cannot verify body check status. "
+                            "Please ensure the customer has approved the body check before completing delivery."
+                        ),
+                    )
+
             step = await service.complete_step(
                 booking_id=booking_id,
                 step_id=step_id,
@@ -751,6 +1221,27 @@ async def update_step(
                 metadata=metadata,
                 authorization=authorization,
             )
+
+            # When driver completes payment_collection, record COD in booking-engagement + finance (for transactions)
+            if step.step_name == "payment_collection" and authorization:
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        r = await client.post(
+                            f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}/record-cod-collected",
+                            headers={"Authorization": authorization},
+                        )
+                        if r.status_code in (200, 201):
+                            logger.info(
+                                f"Recorded COD collected for booking {booking_id}"
+                            )
+                        else:
+                            logger.warning(
+                                f"record-cod-collected returned {r.status_code} for booking {booking_id}: {r.text}"
+                            )
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to record COD collected for booking {booking_id}: {e}"
+                    )
         elif request.action == "skip":
             step = await service.skip_step(
                 booking_id=booking_id,
@@ -760,9 +1251,8 @@ async def update_step(
                 reason=request.reason,
             )
         else:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid action. Must be one of: start, complete, skip",
+            await raise_translated_error(
+                "OPS_I004", user_lang, status.HTTP_400_BAD_REQUEST
             )
 
         # Fetch body check approval status from booking-engagement for dynamic display name
@@ -831,6 +1321,7 @@ async def update_step(
             else False,
             created_at=step.created_at,
             updated_at=step.updated_at,
+            actor=step.actor or "driver",  # Default to "driver" if not set
         )
 
     except ValueError as e:
@@ -849,6 +1340,7 @@ async def update_step_metadata(
     metadata: StepMetadataUpdate,
     db: AsyncSession = Depends(get_db),
     user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
 ):
     """Update step metadata."""
     current_user, authorization = user_auth
@@ -931,10 +1423,85 @@ async def update_step_metadata(
             else False,
             created_at=step.created_at,
             updated_at=step.updated_at,
+            actor=step.actor or "driver",  # Default to "driver" if not set
         )
 
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+def _convert_fee_item(item: dict):
+    """Convert item dict to FeeBreakdownItem (service or part)."""
+    item_type = item.get("type", "service")
+    if item_type == "part":
+        return PartFeeItem(**item)
+    addons_data = item.get("addons", [])
+    addons = [AddonFeeItem(**addon) for addon in addons_data] if addons_data else []
+    service_data = {**item, "addons": addons}
+    if item_type != "service":
+        service_data["type"] = "service"
+    return ServiceFeeItem(**service_data)
+
+
+@router.post(
+    "/bookings/batch/fee-details",
+    response_model=BatchFeeDetailsResponse,
+    summary="Get fee details for multiple bookings (batch)",
+    description="Get unified fee details for payment collection for multiple bookings. Same as single fee-details per booking. Returns success per booking and failed list for any that could not be fetched.",
+)
+async def get_batch_fee_details(
+    request: BatchFeeDetailsRequest,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
+):
+    """
+    Get fee details for multiple bookings.
+
+    For each booking_id, returns the same structure as GET /bookings/{booking_id}/fee-details.
+    Use this to show fee breakdown for batch payment (e.g. company paying for multiple bookings).
+    """
+    current_user, authorization = user_auth
+    fee_service = get_fee_service(db=db)
+    fee_details_list = []
+    failed_list = []
+
+    for booking_id in request.booking_ids:
+        try:
+            fd = await fee_service.get_fee_details(
+                booking_id=booking_id, authorization=authorization
+            )
+            fee_details_list.append(
+                FeeDetailsResponse(
+                    booking_id=fd["booking_id"],
+                    quotation_id=fd.get("quotation_id"),
+                    price_mode=fd["price_mode"],
+                    fee_breakdown=[
+                        _convert_fee_item(item) for item in fd["fee_breakdown"]
+                    ],
+                    subtotal=fd["subtotal"],
+                    total=fd["total"],
+                    currency=fd.get("currency", "IQD"),
+                    is_express=fd.get("is_express"),
+                    express_surcharge_amount=fd.get("express_surcharge_amount"),
+                    round_off_amount=fd.get("round_off_amount"),
+                    total_explanation=fd.get("total_explanation"),
+                )
+            )
+        except (ValueError, Exception) as e:
+            logger.warning(
+                "Failed to fetch fee details for booking %s: %s",
+                booking_id,
+                str(e),
+            )
+            failed_list.append(
+                BatchFeeDetailsFailedItem(booking_id=booking_id, error=str(e))
+            )
+
+    return BatchFeeDetailsResponse(
+        fee_details=fee_details_list,
+        failed=failed_list,
+    )
 
 
 @router.get(
@@ -947,6 +1514,7 @@ async def get_fee_details(
     booking_id: UUID,
     db: AsyncSession = Depends(get_db),
     user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
 ):
     """
     Get fee details for a booking.
@@ -973,42 +1541,20 @@ async def get_fee_details(
             booking_id=booking_id, authorization=authorization
         )
 
-        # Convert fee breakdown items based on type
-        def convert_item(item):
-            """Convert item dict to appropriate FeeBreakdownItem type."""
-            item_type = item.get("type", "service")
-
-            if item_type == "part":
-                return PartFeeItem(**item)
-            elif item_type == "service":
-                # Convert addons if present
-                addons_data = item.get("addons", [])
-                addons = (
-                    [AddonFeeItem(**addon) for addon in addons_data]
-                    if addons_data
-                    else []
-                )
-                service_data = {**item, "addons": addons}
-                return ServiceFeeItem(**service_data)
-            else:
-                # Fallback to service for unknown types
-                addons_data = item.get("addons", [])
-                addons = (
-                    [AddonFeeItem(**addon) for addon in addons_data]
-                    if addons_data
-                    else []
-                )
-                service_data = {**item, "addons": addons, "type": "service"}
-                return ServiceFeeItem(**service_data)
-
         return FeeDetailsResponse(
             booking_id=fee_details["booking_id"],
             quotation_id=fee_details.get("quotation_id"),
             price_mode=fee_details["price_mode"],
-            fee_breakdown=[convert_item(item) for item in fee_details["fee_breakdown"]],
+            fee_breakdown=[
+                _convert_fee_item(item) for item in fee_details["fee_breakdown"]
+            ],
             subtotal=fee_details["subtotal"],
             total=fee_details["total"],
             currency=fee_details.get("currency", "IQD"),
+            is_express=fee_details.get("is_express"),
+            express_surcharge_amount=fee_details.get("express_surcharge_amount"),
+            round_off_amount=fee_details.get("round_off_amount"),
+            total_explanation=fee_details.get("total_explanation"),
         )
 
     except ValueError as e:
@@ -1019,7 +1565,205 @@ async def get_fee_details(
             f"Unexpected error fetching fee details for booking {booking_id}: {e}",
             exc_info=True,
         )
+        await raise_translated_error(
+            "OPS_E003", user_lang, status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+@router.post(
+    "/bookings/{booking_id}/report-customer-availability",
+    response_model=ReportCustomerAvailabilityResponse,
+    summary="Report customer availability at location",
+    description="Driver reports whether customer is available at the location. If customer is not available, emits CUSTOMER_NOT_AVAILABLE event to customer and admin.",
+)
+async def report_customer_availability(
+    booking_id: UUID,
+    request: ReportCustomerAvailabilityRequest,
+    db: AsyncSession = Depends(get_db),
+    user_auth: tuple = Depends(get_current_user_with_auth),
+    user_lang: str = Depends(get_user_language),
+):
+    """
+    Report customer availability status.
+
+    When driver arrives at location and checks customer availability:
+    - If customer is available: Returns success (no event needed)
+    - If customer is not available: Emits CUSTOMER_NOT_AVAILABLE event to customer and admin
+
+    The event includes:
+    - Booking reference ID
+    - Driver ID
+    - Location coordinates (from booking pickup location)
+    - Notes, wait time, contact attempts
+    - Recommended next action
+    """
+    current_user, authorization = user_auth
+    driver_id = UUID(current_user.get("sub"))
+    actor_role = get_actor_role(current_user)
+
+    # Verify user is a driver
+    if actor_role not in [ActorRole.DRIVER, ActorRole.TECHNICIAN, ActorRole.TOW_DRIVER]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only drivers can report customer availability",
+        )
+
+    try:
+        # Fetch booking details from booking-engagement service
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            booking_url = f"{BOOKING_ENGAGEMENT_BASE_URL}/bookings/{booking_id}"
+            booking_response = await client.get(
+                booking_url,
+                headers={"Authorization": authorization} if authorization else {},
+                timeout=5.0,
+            )
+
+            if booking_response.status_code != 200:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Booking {booking_id} not found",
+                )
+
+            booking_data = booking_response.json()
+            if "data" in booking_data:
+                booking_data = booking_data["data"]
+
+            reference_id = booking_data.get("reference_id", "")
+            # Booking-engagement detailed response has user_id inside user object, not at top level
+            user_id = booking_data.get("user_id") or (
+                booking_data.get("user") or {}
+            ).get("user_id")
+            if not user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Booking missing user_id",
+                )
+
+            # Get location coordinates from booking
+            # Try pickup_location first, then fallback to coordinates fields
+            location_coords = None
+            pickup_location = booking_data.get("pickup_location")
+            if pickup_location:
+                if isinstance(pickup_location, dict):
+                    lat = pickup_location.get("latitude") or pickup_location.get("lat")
+                    lng = pickup_location.get("longitude") or pickup_location.get("lng")
+                    if lat is not None and lng is not None:
+                        location_coords = LocationCoordinates(
+                            latitude=lat, longitude=lng
+                        )
+                elif hasattr(pickup_location, "latitude") and hasattr(
+                    pickup_location, "longitude"
+                ):
+                    location_coords = LocationCoordinates(
+                        latitude=pickup_location.latitude,
+                        longitude=pickup_location.longitude,
+                    )
+
+            # Fallback to direct coordinates fields
+            if not location_coords:
+                lat = booking_data.get("pickup_latitude") or booking_data.get(
+                    "latitude"
+                )
+                lng = booking_data.get("pickup_longitude") or booking_data.get(
+                    "longitude"
+                )
+                if lat is not None and lng is not None:
+                    location_coords = LocationCoordinates(latitude=lat, longitude=lng)
+
+            # If still no coordinates, try to get from latest location update
+            if not location_coords:
+                try:
+                    from app.services.location_service import LocationService
+
+                    location_service = LocationService(db)
+                    latest_location = await location_service.get_latest_location(
+                        booking_id
+                    )
+                    if latest_location and latest_location.current_location:
+                        loc = latest_location.current_location
+                        location_coords = LocationCoordinates(
+                            latitude=loc.get("latitude", 0.0),
+                            longitude=loc.get("longitude", 0.0),
+                        )
+                except Exception as e:
+                    logger.warning(
+                        f"Could not fetch location from location service: {e}"
+                    )
+
+            # Default to (0, 0) if still no coordinates (shouldn't happen in practice)
+            if not location_coords:
+                logger.warning(
+                    f"No location coordinates found for booking {booking_id}, using default"
+                )
+                location_coords = LocationCoordinates(latitude=0.0, longitude=0.0)
+
+        # If customer is available, just return success (no event needed)
+        if request.is_available:
+            return ReportCustomerAvailabilityResponse(
+                success=True,
+                message="Customer availability reported successfully",
+                event_emitted=False,
+            )
+
+        # Customer is not available - emit CUSTOMER_NOT_AVAILABLE event
+        # Override default admin-only behavior to include customer room
+        target_rooms = [
+            f"booking:{booking_id}:customer",  # Customer needs to know
+            "admin:dashboard:bookings",  # Admin needs to know
+        ]
+
+        # Add company room if booking has company_id
+        company_id = booking_data.get("company_id")
+        if company_id:
+            try:
+                company_uuid = (
+                    UUID(company_id) if isinstance(company_id, str) else company_id
+                )
+                target_rooms.append(f"company:{company_uuid}:bookings")
+            except (ValueError, TypeError):
+                logger.warning(f"Invalid company_id format: {company_id}")
+
+        # Emit the event
+        event_success = await publish_event(
+            event_type=EventType.CUSTOMER_NOT_AVAILABLE,
+            booking_id=booking_id,
+            actor_id=driver_id,
+            actor_role=actor_role,
+            data={
+                "reference_id": reference_id,
+                "driver_id": str(driver_id),
+                "location": {
+                    "latitude": location_coords.latitude,
+                    "longitude": location_coords.longitude,
+                },
+                "reported_at": datetime.now(timezone.utc).isoformat(),
+                "wait_time_minutes": request.wait_time_minutes,
+                "contact_attempts": request.contact_attempts,
+                "notes": request.note,
+                "next_action": request.next_action,
+            },
+            target_rooms=target_rooms,
+        )
+
+        if not event_success:
+            logger.error(
+                f"Failed to emit CUSTOMER_NOT_AVAILABLE event for booking {booking_id}"
+            )
+
+        return ReportCustomerAvailabilityResponse(
+            success=True,
+            message="Customer not available reported. Event sent to customer and admin.",
+            event_emitted=True,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            f"Error reporting customer availability for booking {booking_id}: {e}",
+            exc_info=True,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch fee details. Please try again.",
+            detail=f"Failed to report customer availability: {str(e)}",
         )

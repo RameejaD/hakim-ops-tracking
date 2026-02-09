@@ -102,6 +102,7 @@ async def _listen_for_messages() -> None:
     and broadcasts them to local WebSocket connections.
     """
     global _pubsub
+    import time
 
     if _pubsub is None:
         return
@@ -110,6 +111,8 @@ async def _listen_for_messages() -> None:
 
     try:
         async for message in _pubsub.listen():
+            message_start = time.perf_counter()
+
             if message["type"] not in ("pmessage", "message"):
                 continue
 
@@ -121,11 +124,13 @@ async def _listen_for_messages() -> None:
                     continue
 
                 # Parse the message
+                parse_start = time.perf_counter()
                 try:
                     parsed = json.loads(data)
                 except json.JSONDecodeError:
                     logger.warning(f"Invalid JSON in Redis message: {data[:100]}")
                     continue
+                parse_time = (time.perf_counter() - parse_start) * 1000
 
                 # Extract event and target rooms
                 event_data = parsed.get("event", {})
@@ -135,21 +140,31 @@ async def _listen_for_messages() -> None:
                     continue
 
                 # Build the WebSocket message
+                build_start = time.perf_counter()
                 ws_message = {
                     "type": "event",
                     "event_type": event_data.get("metadata", {}).get("event_type"),
                     "data": event_data,
                     "timestamp": parsed.get("published_at"),
                 }
+                build_time = (time.perf_counter() - build_start) * 1000
 
-                # Broadcast to target rooms
+                # Broadcast to target rooms with deduplication
                 if target_rooms:
                     logger.info(
-                        f"🔔 Received event {ws_message.get('event_type')} for rooms: {target_rooms}"
+                        f"🔔 Received event {ws_message.get('event_type')} for rooms: {target_rooms} | "
+                        f"Parse: {parse_time:.2f}ms, Build: {build_time:.2f}ms"
                     )
-                    sent = await manager.send_to_rooms(target_rooms, ws_message)
+                    broadcast_start = time.perf_counter()
+                    sent = await manager.send_event_to_rooms_with_deduplication(
+                        target_rooms, ws_message
+                    )
+                    broadcast_time = (time.perf_counter() - broadcast_start) * 1000
+                    total_time = (time.perf_counter() - message_start) * 1000
+
                     logger.info(
-                        f"📤 Broadcast event to {sent} connections via {len(target_rooms)} rooms"
+                        f"📤 Broadcast event to {sent} connections via {len(target_rooms)} rooms | "
+                        f"Broadcast: {broadcast_time:.2f}ms, Total: {total_time:.2f}ms"
                     )
                 else:
                     # If no specific rooms, try to extract from channel

@@ -2,7 +2,7 @@
 Pydantic schemas for all real-time event types.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Optional, List
@@ -39,6 +39,9 @@ class EventType(str, Enum):
     # Approval events
     APPROVAL_PRICE_REQUESTED = "approval.price_requested"
     APPROVAL_PRICE_RESPONSE = "approval.price_response"
+    APPROVAL_REQUESTED = "approval.requested"
+    APPROVAL_RESPONSE = "approval.response"
+    APPROVAL_EXPIRED = "approval.expired"
 
     # Payment events
     PAYMENT_INITIATED = "payment.initiated"
@@ -55,15 +58,14 @@ class EventType(str, Enum):
     INSPECTION_STARTED = "inspection.started"
     INSPECTION_IMAGE_UPLOADED = "inspection.image_uploaded"
 
-    # Approval events (extended)
-    APPROVAL_REQUESTED = "approval.requested"
-    APPROVAL_RESPONSE = "approval.response"
-
     # Rating events
     BOOKING_RATING_SUBMITTED = "booking.rating_submitted"
 
     # Exception events
     CUSTOMER_NOT_AVAILABLE = "customer.not_available"
+
+    # Driver reconnection events
+    DRIVER_RECONNECT_REQUIRED = "driver.reconnect_required"
 
 
 class ActorRole(str, Enum):
@@ -72,6 +74,7 @@ class ActorRole(str, Enum):
     CUSTOMER = "customer"
     DRIVER = "driver"
     TECHNICIAN = "technician"
+    EMERGENCY_TECHNICIAN = "emergency_technician"
     TOW_DRIVER = "tow_driver"
     ADMIN = "admin"
     SYSTEM = "system"
@@ -83,11 +86,15 @@ class EventMetadata(BaseModel):
     event_id: UUID = Field(..., description="Unique event identifier")
     event_type: EventType = Field(..., description="Type of the event")
     timestamp: datetime = Field(
-        default_factory=datetime.utcnow, description="When the event occurred"
+        default_factory=datetime.now(timezone.utc),
+        description="When the event occurred",
     )
     actor_id: UUID = Field(..., description="User who triggered the event")
     actor_role: ActorRole = Field(..., description="Role of the actor")
     booking_id: UUID = Field(..., description="Related booking ID")
+    dispatch_id: Optional[UUID] = Field(
+        None, description="Related dispatch ID (if applicable)"
+    )
     synced_from_offline: bool = Field(
         default=False, description="Whether synced from offline"
     )

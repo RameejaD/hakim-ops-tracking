@@ -9,7 +9,6 @@ from app.core.middleware import LoggingMiddleware, StandardResponseMiddleware
 from app.api.router import router as api_router
 from app.core.config import settings
 from app.websocket import websocket_router, start_redis_listener, stop_redis_listener
-from app.consumers import start_sqs_consumer, stop_sqs_consumer
 from app.services.approval_timeout_service import get_approval_timeout_service
 
 
@@ -25,20 +24,66 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info("Application starting up", version="0.1.0")
 
-    # Start Redis pub/sub listener for cross-instance WebSocket sync
+    # Start Redis pub/sub listener for real-time WebSocket delivery
+    # This should ALWAYS run regardless of EVENTS_LOCAL_MODE
     try:
         await start_redis_listener()
-        logger.info("Redis pub/sub listener started")
+        logger.info(
+            "✅ Redis pub/sub listener started for real-time WebSocket delivery"
+        )
     except Exception as e:
-        logger.warning(f"Failed to start Redis listener (WebSocket sync disabled): {e}")
+        logger.warning(f"Failed to start Redis listener: {e}")
 
-    # Start SQS consumer for event processing (production only)
+    # Start role-based SQS consumers for guaranteed delivery (production only)
+    # NOTE: Main SQS consumer (hakim-events-main) has been removed in favor of role-based consumers
     if not settings.EVENTS_LOCAL_MODE:
         try:
-            await start_sqs_consumer()
-            logger.info("SQS consumer started")
+            from app.consumers.role_sqs_consumer import start_role_consumers
+
+            await start_role_consumers()
+            logger.info("Role-based SQS consumers started")
         except Exception as e:
-            logger.warning(f"Failed to start SQS consumer: {e}")
+            logger.warning(f"Failed to start role-based SQS consumers: {e}")
+
+    # Start driver reconnection consumer (production only)
+    if not settings.EVENTS_LOCAL_MODE:
+        # Derive DLQ URL from driver queue URL
+        driver_dlq_url = ""
+        if settings.SQS_DRIVER_QUEUE_URL:
+            parts = settings.SQS_DRIVER_QUEUE_URL.rsplit("/", 1)
+            if len(parts) == 2:
+                driver_dlq_url = f"{parts[0]}/{parts[1]}-dlq"
+
+        logger.info(
+            f"\n{'=' * 80}\n"
+            f"🔧 DRIVER RECONNECTION CONSUMER CONFIGURATION\n"
+            f"{'=' * 80}\n"
+            f"Mode:                 {'LOCAL (Disabled)' if settings.EVENTS_LOCAL_MODE else 'PRODUCTION (Enabled)'}\n"
+            f"Driver Queue URL:     {settings.SQS_DRIVER_QUEUE_URL or 'Not configured'}\n"
+            f"Driver DLQ URL:      {driver_dlq_url or 'Not configured (auto-derived)'}\n"
+            f"{'=' * 80}"
+        )
+
+        try:
+            from app.consumers.driver_reconnect_consumer import (
+                start_driver_reconnect_consumer,
+            )
+
+            await start_driver_reconnect_consumer()
+
+            # Start DLQ handler if driver queue URL is configured
+            if driver_dlq_url:
+                from app.consumers.dlq_handler import start_dlq_handler
+
+                await start_dlq_handler(driver_dlq_url)
+                logger.info("Driver DLQ handler started")
+        except Exception as e:
+            logger.error(
+                f"\n❌ FAILED TO START DRIVER RECONNECTION CONSUMER\n"
+                f"   Error: {e}\n"
+                f"   The service will continue running but driver reconnection processing is disabled.\n",
+                exc_info=True,
+            )
 
     # Start approval timeout service
     try:
@@ -47,6 +92,14 @@ async def lifespan(app: FastAPI):
         logger.info("Approval timeout service started")
     except Exception as e:
         logger.warning(f"Failed to start approval timeout service: {e}")
+
+    # Start event persister workers for DB + SNS persistence
+    try:
+        from app.workers.event_persister import start_event_persister_workers
+
+        await start_event_persister_workers()
+    except Exception as e:
+        logger.error(f"Failed to start event persister workers: {e}", exc_info=True)
 
     # Register WebSocket handlers
     try:
@@ -76,6 +129,14 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Application shutting down")
 
+    # Stop event persister workers
+    try:
+        from app.workers.event_persister import stop_event_persister_workers
+
+        await stop_event_persister_workers()
+    except Exception as e:
+        logger.warning(f"Error stopping event persister workers: {e}")
+
     # Stop approval timeout service
     try:
         timeout_service = get_approval_timeout_service()
@@ -83,11 +144,25 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Error stopping approval timeout service: {e}")
 
-    # Stop SQS consumer
+    # Stop driver reconnection consumer and DLQ handler
     try:
-        await stop_sqs_consumer()
+        from app.consumers.driver_reconnect_consumer import (
+            stop_driver_reconnect_consumer,
+        )
+        from app.consumers.dlq_handler import stop_dlq_handler
+
+        await stop_driver_reconnect_consumer()
+        await stop_dlq_handler()
     except Exception as e:
-        logger.warning(f"Error stopping SQS consumer: {e}")
+        logger.warning(f"Error stopping driver reconnection consumer: {e}")
+
+    # Stop role-based SQS consumers
+    try:
+        from app.consumers.role_sqs_consumer import stop_role_consumers
+
+        await stop_role_consumers()
+    except Exception as e:
+        logger.warning(f"Error stopping role-based SQS consumers: {e}")
 
     # Stop Redis pub/sub listener
     try:

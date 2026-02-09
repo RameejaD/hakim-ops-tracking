@@ -37,6 +37,7 @@ class Settings(BaseSettings):
 
     # AWS Configuration for SNS/SQS
     AWS_REGION: str = ""
+    AWS_SQS_REGION: str = ""  # Used by deployed environment
     AWS_S3_BUCKET_NAME: str = ""
 
     # SNS Topics
@@ -44,13 +45,22 @@ class Settings(BaseSettings):
     SNS_DRIVER_EVENTS_TOPIC_ARN: str = ""
     SNS_PAYMENT_EVENTS_TOPIC_ARN: str = ""
 
-    # SQS Queues
-    SQS_WEBSOCKET_EVENTS_QUEUE_URL: str = ""
-    SQS_EVENTS_DEAD_LETTER_QUEUE_URL: str = ""
+    # Role-Based SQS Queues for Guaranteed Delivery
+    SQS_CUSTOMER_QUEUE_URL: str = ""
+    SQS_DRIVER_QUEUE_URL: str = ""
+    SQS_ADMIN_QUEUE_URL: str = ""
+    SQS_SERVICE_CENTER_QUEUE_URL: str = ""
+    SQS_COMPANY_QUEUE_URL: str = ""
 
     # Event system settings
     EVENTS_ENABLED: bool = True
-    EVENTS_LOCAL_MODE: bool = True  # Use local Redis pub/sub instead of SNS/SQS in dev
+    EVENTS_LOCAL_MODE: bool = (
+        False  # Use SNS/SQS for production; set to True for local dev with Redis
+    )
+
+    # AWS SNS/SQS for Event Persistence
+    AWS_SNS_TOPIC_NAME: str = "hakim-booking-events"
+    AWS_SNS_REGION: str = "me-central-1"
 
     model_config = SettingsConfigDict(
         env_file=env_path,
@@ -59,6 +69,10 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# Map AWS_SQS_REGION to AWS_REGION if AWS_REGION is not set
+if not settings.AWS_REGION and settings.AWS_SQS_REGION:
+    settings.AWS_REGION = settings.AWS_SQS_REGION
 
 # Service URLs based on environment
 # Use environment variables if provided (from docker-compose), otherwise fall back to defaults

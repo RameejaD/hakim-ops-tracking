@@ -27,6 +27,8 @@ def get_user_role_from_token(token_payload: dict) -> str:
     # Priority order for role detection
     if "super_admin" in realm_roles:
         return "super_admin"
+    if "admin" in realm_roles:
+        return "admin"
     if "driver" in realm_roles:
         return "driver"
     if "technician" in realm_roles:
@@ -37,6 +39,8 @@ def get_user_role_from_token(token_payload: dict) -> str:
         return "service_center_manager"
     if "service_center_admin" in realm_roles:
         return "service_center_admin"
+    if "company_admin" in realm_roles or "company_manager" in realm_roles:
+        return "company"
 
     # Default to customer
     return "customer"
@@ -105,7 +109,7 @@ async def booking_websocket(
 
     # Determine rooms based on role
     initial_rooms = []
-    if user_role in ("super_admin", "service_center_admin"):
+    if user_role in ("super_admin", "admin", "service_center_admin"):
         # Admins see all booking events
         initial_rooms.append(f"booking:{booking_id}:all")
         initial_rooms.append(f"booking:{booking_id}:admin")
@@ -166,8 +170,8 @@ async def admin_dashboard_websocket(
         f"Admin WebSocket connection attempt: user_id={user_id}, role={user_role}, realm_roles={token_payload.get('realm_access', {}).get('roles', [])}"
     )
 
-    # Only admins can access dashboard
-    if user_role not in ["super_admin", "service_center_admin"]:
+    # Only admins can access dashboard (super_admin, admin, service_center_admin)
+    if user_role not in ["super_admin", "admin", "service_center_admin"]:
         logger.warning(
             f"Admin WebSocket rejected: user_role={user_role} not in allowed roles"
         )
@@ -244,6 +248,7 @@ async def driver_websocket(
         "technician",
         "tow_driver",
         "super_admin",
+        "admin",
         "service_center_admin",
     ):
         logger.warning(
@@ -328,10 +333,11 @@ async def service_center_websocket(
         await websocket.close(code=4003, reason="Service center access required")
         raise WebSocketDisconnect(code=4003)
 
-    # Subscribe to service center room
+    # Subscribe to service center room only
+    # Note: Do NOT subscribe to admin:dashboard:bookings as that would receive
+    # events from ALL service centers, not just this one
     initial_rooms = [
         f"service_center:{service_center_id}",
-        "admin:dashboard:bookings",  # Also get general booking events
     ]
 
     logger.info(
