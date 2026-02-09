@@ -3,9 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      target: development
+     
     ports:
-      - "8000:8000"
+      - "8003:8003"
     environment:
       - ENVIRONMENT=development
       - LOG_LEVEL=DEBUG
@@ -38,7 +38,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
     ports:
-      - "5432:5432"
+      - "5435:5432"
     restart: unless-stopped
     networks:
       - app-network
@@ -51,7 +51,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "6381:6379"
     volumes:
       - redis_data:/data
     restart: unless-stopped
