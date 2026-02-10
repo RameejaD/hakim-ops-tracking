@@ -185,8 +185,13 @@ class WebSocketManager:
             # Remove connection
             del self._connections[connection_id]
 
-            # NEW: If driver disconnects, publish reconnection event
-            if conn_info.user_role == "driver":
+            # NEW: If driver/technician disconnects, publish reconnection event
+            if conn_info.user_role in (
+                "driver",
+                "technician",
+                "emergency_technician",
+                "tow_driver",
+            ):
                 try:
                     from app.events.driver_reconnect import (
                         publish_driver_reconnect_event,

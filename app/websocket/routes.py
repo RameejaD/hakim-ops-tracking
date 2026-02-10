@@ -33,6 +33,8 @@ def get_user_role_from_token(token_payload: dict) -> str:
         return "driver"
     if "technician" in realm_roles:
         return "technician"
+    if "emergency_technician" in realm_roles:
+        return "emergency_technician"
     if "tow_driver" in realm_roles:
         return "tow_driver"
     if "service_center_manager" in realm_roles:
@@ -113,7 +115,7 @@ async def booking_websocket(
         # Admins see all booking events
         initial_rooms.append(f"booking:{booking_id}:all")
         initial_rooms.append(f"booking:{booking_id}:admin")
-    elif user_role in ("driver", "technician", "tow_driver"):
+    elif user_role in ("driver", "technician", "emergency_technician", "tow_driver"):
         initial_rooms.append(f"booking:{booking_id}:driver")
         initial_rooms.append(f"booking:{booking_id}:all")
     else:
@@ -246,6 +248,7 @@ async def driver_websocket(
     if user_role not in (
         "driver",
         "technician",
+        "emergency_technician",
         "tow_driver",
         "super_admin",
         "admin",
