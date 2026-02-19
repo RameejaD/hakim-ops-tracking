@@ -3,13 +3,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      target: development
+
     ports:
       - "8000:8000"
     environment:
       - ENVIRONMENT=development
       - LOG_LEVEL=DEBUG
-      - DATABASE_URL=postgresql+psycopg://postgres:postgres@db:5432/postgres
+      - DATABASE_URL=postgresql+asyncpg://postgres:12345@localhost:5432/hakim_ops
       - DATABASE_ECHO=true
     volumes:
       - .:/app

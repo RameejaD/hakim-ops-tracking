@@ -9,14 +9,14 @@ class Settings(BaseSettings):
 
     ENVIRONMENT: str = "development"
 
-    DATABASE_URL: str = ""
+    DATABASE_URL: str = "postgresql+asyncpg://postgres:12345@localhost:5432/hakim_ops"
 
     # Service URLs (can be overridden by docker-compose)
     BOOKING_ENGAGEMENT_BASE_URL: str = ""
     CUSTOMER_MANAGMENT_BASE_URL: str = ""
 
     HOST: str = "localhost"
-    PORT: int = 6379
+    PORT: int = 6380
     DB: int = 0
 
     KEYCLOAK_ISSUER: str = ""
@@ -88,7 +88,7 @@ else:
 if settings.CUSTOMER_MANAGMENT_BASE_URL:
     CUSTOMER_MANAGMENT_BASE_URL = settings.CUSTOMER_MANAGMENT_BASE_URL
 elif settings.ENVIRONMENT == "local":
-    CUSTOMER_MANAGMENT_BASE_URL = "http://127.0.0.1:8000/customers/v1"
+    CUSTOMER_MANAGMENT_BASE_URL = "http://127.0.0.1:8005/customers/v1"
 else:
     # Use Docker container name for internal network communication
     CUSTOMER_MANAGMENT_BASE_URL = "http://hakim-customers-partners:8000/customers/v1"

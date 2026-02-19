@@ -7,7 +7,7 @@ from app.core.config import settings
 
 # Create async engine with optimized pooling
 engine = create_async_engine(
-    settings.DATABASE_URL,
+    "postgresql+asyncpg://postgres:12345@localhost:5432/hakim_ops",
     echo=os.getenv("DATABASE_ECHO", "false").lower() == "true",
     pool_size=int(os.getenv("DATABASE_POOL_SIZE", "20")),
     max_overflow=int(os.getenv("DATABASE_MAX_OVERFLOW", "30")),
@@ -15,6 +15,8 @@ engine = create_async_engine(
     pool_recycle=int(os.getenv("DATABASE_POOL_RECYCLE", "3600")),
     pool_pre_ping=os.getenv("DATABASE_POOL_PRE_PING", "true").lower() == "true",
 )
+print("the db url issssssssssssssssssssssssssssssssssssssssssssssssssssssss", settings.DATABASE_URL)
+    
 
 # Create async session maker
 AsyncSessionLocal = async_sessionmaker(
