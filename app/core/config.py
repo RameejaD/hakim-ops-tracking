@@ -80,7 +80,7 @@ if not settings.AWS_REGION and settings.AWS_SQS_REGION:
 if settings.BOOKING_ENGAGEMENT_BASE_URL:
     BOOKING_ENGAGEMENT_BASE_URL = settings.BOOKING_ENGAGEMENT_BASE_URL
 elif settings.ENVIRONMENT == "local":
-    BOOKING_ENGAGEMENT_BASE_URL = "http://127.0.0.1:8001/bookings/v1"
+    BOOKING_ENGAGEMENT_BASE_URL = "http://127.0.0.1:8000/bookings/v1"
 else:
     # Use Docker container name for internal network communication
     BOOKING_ENGAGEMENT_BASE_URL = "http://hakim_booking_engagement:8001/bookings/v1"
@@ -97,7 +97,7 @@ else:
 if settings.CUSTOMER_MANAGMENT_BASE_URL:
     CUSTOMERS_PARTNERS_BASE_URL = settings.CUSTOMER_MANAGMENT_BASE_URL
 elif settings.ENVIRONMENT == "local":
-    CUSTOMERS_PARTNERS_BASE_URL = "http://127.0.0.1:8000/customers"
+    CUSTOMERS_PARTNERS_BASE_URL = "http://127.0.0.1:8004/customers"
 else:
     # Use Docker container name for internal network communication
     CUSTOMERS_PARTNERS_BASE_URL = "http://hakim-customers-partners:8000/customers"
